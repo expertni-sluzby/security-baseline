@@ -24,3 +24,5 @@ jobs:
       # Pull requests scan the changes (the default diff), pushes to main the whole repository: both paths of the
       # sast job run here.
       sast-push: full
+      # Grype blocks here (with enforce), so the enforce path of the sbom job and the gate runs too.
+      grype: enforce
