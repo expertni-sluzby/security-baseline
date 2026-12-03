@@ -168,7 +168,7 @@ a ruleset bypass actor), the bypass actor of `release-tags-creation` and `major-
 | Dependencies | osv-scanner (`packages.lock.json`) | osv-scanner (Maven/Gradle) | osv-scanner (npm lockfile) | osv-scanner (npm lockfile) |
 | SAST | Semgrep (C#) + our pack | Semgrep (Java) + our pack; SpotBugs + FindSecBugs | Semgrep (TS/React) + our pack | Semgrep (TS) + our pack |
 | IaC / images | Trivy `fs` + `config` (Dockerfile, Helm, k8s manifests) + `image` on built images — all stacks |||
-| SBOM | CycloneDX generated per build — all stacks |||
+| SBOM | CycloneDX generated per build — all stacks. Built (2026-12): Syft's SBOM of the repository and Grype over it, report-only at first (docs/baseline.md, *SBOM and Grype*); per built image: not yet |||
 | Repo hygiene | OpenSSF Scorecard (public repos free; private needs GitHub Code Security) |||
 | CI workflows themselves | **zizmor** on `.github/workflows/**` (template injection, unpinned actions, excessive permissions, persisted checkout credentials, `pull_request_target`) + **Harden-Runner** (egress audit → block allowlist) on every baseline job — all repos, including this one |||
 

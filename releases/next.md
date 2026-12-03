@@ -1,4 +1,6 @@
-patch: Číslo verze se při vydání dopočítá samo
-Vydání security-baseline už nepotřebuje číslo verze. PR, které přidá nebo změní `releases/next.md` (první řádek název, zbytek poznámky), se po merge a zeleném self-testu na main vydá s dopočtenou verzí. Rozhodují commity od posledního vydání: `feat…:` znamená minor, jinak patch. Na prvním řádku lze verzi přebít předponou `patch:` nebo `minor:`. Zlom kontraktu (`…!:`, `BREAKING CHANGE`) se automaticky nevydá, patří do v2.
+SBOM ze Syftu a Grype (zatím jen hlásí)
+Nový job `sbom (syft + grype)`: Syft z checkoutu repozitáře vytvoří CycloneDX SBOM (`sbom.cdx.json` v artefaktu `baseline-sbom`) a Grype ho porovná se svou databází zranitelností (GitHub advisories, NVD). Nálezy jdou do DefectDojo jako test `grype` a na stránku Summary do sekce *SBOM and Grype*. Grype běží vedle osv-scanneru, ne místo něj: čtou stejné lockfily, ale s jinou databází, takže každý najde i něco, co ten druhý nezná. Grype navíc kontroluje GitHub Actions použité ve workflow a binárky v repozitáři.
 
-Pro konzumenty se nic nemění, `baseline.yml` je stejný jako ve v1.3.1. Tohle vydání poprvé projde automatickou cestou po merge. (#23)
+Nový vstup `grype` má výchozí hodnotu `report`. Nálezy se tedy jen hlásí (varování, Summary, DefectDojo) a nic neblokují. Ani pád jobu `sbom`, například když nejde stáhnout databáze Grype, gate neshodí. Konzument, který nálezy prošel, nastaví `grype: enforce` a od té chvíle blokují s `enforce: true` od `fail-on` (High/Critical), stejně jako ostatní scannery. Kdy se `enforce` stane výchozím, oznámíme předem. Nálezy, které se repozitáře netýkají, se ignorují v `.grype.yaml` v kořeni repozitáře i s důvodem. Cesty, které Syft nemá katalogizovat, patří do `.syft.yaml`. Postup popisuje docs/baseline.md v sekci *SBOM and Grype*.
+
+Syft 1.57.2 a Grype 0.122.1 jsou připnuté verzí i sha256. Self-test tohoto repozitáře běží s `grype: enforce`.

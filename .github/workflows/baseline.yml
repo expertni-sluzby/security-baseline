@@ -80,6 +80,14 @@ on:
           on a shared runner node all of the node's CPUs.
         type: number
         default: 2
+      grype:
+        description: >-
+          How Grype's findings (the sbom job: Syft's SBOM of the repository, matched by Grype) count. "report" (the
+          default for now): annotated, on the Summary page and in DefectDojo, never blocking, and a failed sbom job does
+          not fail the gate. "enforce": they block like the other scanners' findings, with enforce at fail-on. See
+          docs/baseline.md, "SBOM and Grype".
+        type: string
+        default: report
     secrets:
       DEFECTDOJO_TOKEN:
         required: false
@@ -101,6 +109,10 @@ env:
   SEMGREP_IMAGE: harbor-registry.webgame.cluster.expertni-sluzby.cz/bitnami/semgrep/semgrep:1.179.0@sha256:93963d9295a366f59e4850127b1550400ee7b388f04fe144e4a1f6325d96e01b
   ZIZMOR_VERSION: 1.30.1
   ZIZMOR_SHA256: eee12266b793cb87ad4a7e3af2e72404f8a63e3de5eb099b80bf7b1cfd232a8e
+  SYFT_VERSION: 1.57.2
+  SYFT_SHA256: ad92bd3ec1b94a3df01d4d0aec199afa9c42b72e86da436ff5f837914d32706b
+  GRYPE_VERSION: 0.122.1
+  GRYPE_SHA256: f1ba7e2917ee1395618de20a98da0aa7c0fb1788927797651047c50502a37538
   # jq helpers shared by the Verdict steps. A workflow command (`::error file=..,line=..,title=..::msg`)
   # needs `%` and newlines percent-encoded, and `:` and `,` as well inside property values; `cell`
   # makes a value safe inside a markdown table. annotation(level) takes {file, line, end, title, msg};
@@ -792,12 +804,145 @@ jobs:
           path: reports/
           retention-days: 7
 
+  sbom:
+    name: sbom (syft + grype)
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: 20
+    concurrency:
+      group: ${{ github.event_name == 'pull_request' && format('{0}-{1}-baseline-sbom', github.workflow, github.ref) || format('{0}-baseline-sbom-{1}', github.workflow, github.run_id) }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+    outputs:
+      blocking: ${{ steps.verdict.outputs.blocking }}
+      detail: ${{ steps.verdict.outputs.detail }}
+      reported: ${{ steps.verdict.outputs.reported }}
+      reported-detail: ${{ steps.verdict.outputs.reported-detail }}
+    env:
+      SYFT_CHECK_FOR_APP_UPDATE: "false"
+      GRYPE_CHECK_FOR_APP_UPDATE: "false"
+    steps:
+      - uses: step-security/harden-runner@351661ca32ac09a36dc5ee2d536e3128f2a3c8ed # v2.22.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install syft and grype (pinned, checksum-verified)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o syft.tgz "https://github.com/anchore/syft/releases/download/v${SYFT_VERSION}/syft_${SYFT_VERSION}_linux_amd64.tar.gz"
+          echo "${SYFT_SHA256}  syft.tgz" | sha256sum -c -
+          curl -fsSL -o grype.tgz "https://github.com/anchore/grype/releases/download/v${GRYPE_VERSION}/grype_${GRYPE_VERSION}_linux_amd64.tar.gz"
+          echo "${GRYPE_SHA256}  grype.tgz" | sha256sum -c -
+          tar -xzf syft.tgz -C "$RUNNER_TEMP/bin" syft
+          tar -xzf grype.tgz -C "$RUNNER_TEMP/bin" grype
+          rm syft.tgz grype.tgz
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: syft (SBOM of the repository, CycloneDX)
+        env:
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p reports
+          # The repository as checked out: lockfiles, manifests Syft understands, binaries and GitHub Actions references.
+          # A repository's .syft.yaml (exclude:) applies; an --exclude here would replace its list, so there is none
+          # (Syft catalogues nothing inside .git). The Syft JSON feeds Grype (it keeps more than CycloneDX); the
+          # CycloneDX document is the SBOM in the artifact.
+          syft scan dir:. --source-name "$REPO" --source-version "$SHA" --quiet \
+            -o "syft-json=$RUNNER_TEMP/sbom.syft.json" -o cyclonedx-json=reports/sbom.cdx.json
+      - name: grype (matches the SBOM against its vulnerability database)
+        run: |
+          set -euo pipefail
+          # The database is downloaded fresh into the job's temp directory (never a cache another job on a shared
+          # runner could have left), and Grype refuses one older than five days. A repository's .grype.yaml (ignore
+          # rules) applies. Without --fail-on Grype exits 0 with findings; anything else is a crash.
+          GRYPE_DB_CACHE_DIR="$RUNNER_TEMP/grype-db" grype "sbom:$RUNNER_TEMP/sbom.syft.json" --quiet \
+            -o json --file reports/grype.json
+      - id: verdict
+        name: Verdict
+        env:
+          FAIL_ON: ${{ inputs.fail-on }}
+          ENFORCE: ${{ inputs.enforce }}
+          GRYPE_MODE: ${{ inputs.grype }}
+        run: |
+          set -euo pipefail
+          sev='["High","Critical"]'; threshold=High; [ "$FAIL_ON" = critical ] && { sev='["Critical"]'; threshold=Critical; }
+          level=warning; [ "$ENFORCE" = true ] && level=error
+          # One row per advisory and package version, with every place the package was found.
+          # With grype: report a finding at the threshold is reported (annotated as a warning), never blocking.
+          jq --argjson sev "$sev" --arg mode "$GRYPE_MODE" '
+            [ .matches[]? | (.vulnerability.severity as $s | ($sev | index($s)) != null) as $at
+              | { id: .vulnerability.id, sev: .vulnerability.severity, at: $at,
+                  pkg: .artifact.name, version: .artifact.version, type: .artifact.type,
+                  location: ((.artifact.locations[0].path // "") | ltrimstr("/")),
+                  url: (.vulnerability.dataSource // ""),
+                  summary: ((.vulnerability.description // ([.relatedVulnerabilities[]?.description // empty] | first) // "") | split("\n")[0]),
+                  fixed: (if .vulnerability.fix.state == "fixed" then (.vulnerability.fix.versions // []) else [] end) } ]
+            | group_by([.pkg, .version, .id]) | map(.[0] + { locations: (map(.location) | map(select(. != "")) | unique) } | del(.location))
+            | map(. + { blocking: (.at and $mode == "enforce"), reported: (.at and $mode != "enforce") })
+            | sort_by((.sev as $s | ["Critical", "High", "Medium", "Low", "Negligible", "Unknown"] | index($s)) // 9, .pkg)' reports/grype.json > matches.json
+          n=$(jq '[.[] | select(.blocking)] | length' matches.json)
+          reported=$(jq '[.[] | select(.reported)] | length' matches.json)
+          at=$((n + reported))
+          total=$(jq 'length' matches.json)
+          components=$(jq -r '.artifacts | length' "$RUNNER_TEMP/sbom.syft.json")
+          types=$(jq -r '[.artifacts[].type] | group_by(.) | map("\(.[0]) \(length)") | join(", ")' "$RUNNER_TEMP/sbom.syft.json")
+          line() { jq -r --arg f "$1" '[.[] | select(.[$f])][:3]
+            | map("\(.pkg)@\(.version) \(.id) (\(.sev)\(if (.fixed | length) > 0 then ", fixed in \(.fixed | join(", "))" else ", no fixed version yet" end))")
+            | join("; ")' matches.json | tr -d '\n\r'; }
+          detail=$(line blocking); [ "$n" -gt 3 ] && detail="$detail; +$((n - 3)) more"
+          rdetail=$(line reported); [ "$reported" -gt 3 ] && rdetail="$rdetail; +$((reported - 3)) more"
+          echo "blocking=$n" >> "$GITHUB_OUTPUT"
+          echo "detail=$detail" >> "$GITHUB_OUTPUT"
+          echo "reported=$reported" >> "$GITHUB_OUTPUT"
+          echo "reported-detail=$rdetail" >> "$GITHUB_OUTPUT"
+          jq -r --arg level "$level" "$JQ_GH"'[.[] | select(.at)][:10][]
+            | (if .blocking then $level else "warning" end) as $l
+            | .file = (.locations[0] // "") | .line = 0 | .end = 0
+            | .title = "grype: \(.pkg)@\(.version) \(.id)\(if .blocking then "" else " (grype: report)" end)"
+            | .msg = "\(.sev): \(.summary | rtrimstr(".")). \(if (.fixed | length) > 0 then "Fixed in \(.fixed | join(", "))." else "No fixed version yet." end) Found in: \(.locations[:5] | join(", "))\(if (.locations | length) > 5 then ", ..." else "" end). \(.url)"
+            | annotation($l)' matches.json
+          {
+            echo "### SBOM and Grype"
+            echo "Syft: $components components in the repository${types:+ ($types)}; the CycloneDX SBOM is \`sbom.cdx.json\` in the \`baseline-sbom\` artifact."
+            echo "Grype: $total advisories in total, $at at or above $threshold$( [ "$GRYPE_MODE" = enforce ] || echo " (reported, not blocking: \`grype: report\`)")."
+            if [ "$at" != 0 ]; then
+              echo
+              echo "| severity | package | advisory | fixed in | found in |"
+              echo "|---|---|---|---|---|"
+              jq -r "$JQ_GH"'[.[] | select(.at)][:50][]
+                | "| \(.sev) | `\(.pkg | cell)@\(.version | cell)` (\(.type)) | \(if .url != "" then "[\(.id)](\(.url))" else .id end) \(.summary | cell) | \(if (.fixed | length) > 0 then (.fixed | join(", ")) else "none yet" end) | \(.locations[:5] | map("`\(cell)`") | join("<br>")) |"' matches.json
+              if [ "$at" -gt 50 ]; then echo; echo "+$((at - 50)) more in the \`baseline-sbom\` artifact (\`grype.json\`)."; fi
+              echo
+              echo "Fix: upgrade to a fixed version. Grype and osv-scanner read the same lockfiles with different databases, so an advisory often appears in both sections; one upgrade fixes both. A match that does not apply (unreachable code, a false match) is ignored in \`.grype.yaml\` at the repository root (\`ignore:\` with \`vulnerability\`, optionally \`package\`, and a \`reason\`) (docs/baseline.md, SBOM and Grype)."
+            fi
+            if [ "$total" -gt "$at" ]; then
+              echo
+              echo "<details><summary>$((total - at)) below the threshold</summary>"
+              echo
+              echo "| severity | package | advisory | fixed in |"
+              echo "|---|---|---|---|"
+              jq -r "$JQ_GH"'[.[] | select(.at | not)][:30][]
+                | "| \(.sev) | `\(.pkg | cell)@\(.version | cell)` | \(if .url != "" then "[\(.id)](\(.url))" else .id end) \(.summary | cell) | \(if (.fixed | length) > 0 then (.fixed | join(", ")) else "none yet" end) |"' matches.json
+              echo
+              echo "</details>"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: baseline-sbom
+          path: reports/
+          retention-days: 7
+
   defectdojo:
     name: upload to DefectDojo
     # Only reviewed code reaches the findings store: pushes, scheduled and manual runs.
     # Pull requests are gated in CI but not recorded (fork PRs carry no secrets anyway).
     if: ${{ always() && github.event_name != 'pull_request' && inputs.defectdojo-url != '' }}
-    needs: [secrets, dependencies, iac, sast, workflows]
+    needs: [secrets, dependencies, iac, sast, workflows, sbom]
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 15
     permissions:
@@ -859,13 +1004,14 @@ jobs:
           upload trivy-config.json "Trivy Scan"          "trivy config"
           upload semgrep.json      "Semgrep JSON Report" "semgrep"
           upload zizmor.sarif      "SARIF"               "zizmor"
+          upload grype.json        "Anchore Grype"       "grype"
           rm -f /tmp/dd-resp.json
           exit "$failed"
 
   gate:
     name: gate
     if: ${{ always() }}
-    needs: [secrets, dependencies, iac, sast, workflows]
+    needs: [secrets, dependencies, iac, sast, workflows, sbom]
     runs-on: ${{ fromJSON(inputs.runs-on) }}
     timeout-minutes: 5
     concurrency:
@@ -882,6 +1028,7 @@ jobs:
           ENFORCE: ${{ inputs.enforce }}
           FAIL_ON: ${{ inputs.fail-on }}
           BASELINE_RULES: ${{ inputs.baseline-rules }}
+          GRYPE: ${{ inputs.grype }}
           RESULTS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
@@ -893,8 +1040,17 @@ jobs:
               summary "### Gate: failed" "" "The input baseline-rules is '$BASELINE_RULES'; it takes report or enforce."
               exit 1 ;;
           esac
-          # A scanner that did not finish is unknown, and unknown never passes.
-          crashed=$(jq -r '[to_entries[] | select(.value.result != "success") | .key] | join(", ")' <<<"$RESULTS")
+          case "$GRYPE" in
+            report|enforce) ;;
+            *)
+              echo "::error title=gate blocked (invalid input)::grype is '$GRYPE'; it takes report or enforce (docs/baseline.md)."
+              summary "### Gate: failed" "" "The input grype is '$GRYPE'; it takes report or enforce."
+              exit 1 ;;
+          esac
+          # A scanner that did not finish is unknown, and unknown never passes. The sbom job is the exception while
+          # Grype only reports (grype: report): it is new, and a release must not newly block (docs/baseline.md, Versions).
+          crashed=$(jq -r --arg g "$GRYPE" '[to_entries[] | select(.value.result != "success")
+            | select(.key != "sbom" or $g == "enforce") | .key] | join(", ")' <<<"$RESULTS")
           if [ -n "$crashed" ]; then
             echo "::error title=gate blocked (a scanner did not finish)::The job(s) $crashed did not succeed, so nothing is known about what they scan and the gate fails. Open the job for its log; if the cause was transient (a download, the network), re-run the failed jobs."
             summary "### Gate: failed" "" "Scanner job(s) did not finish: $crashed. Open the job for its log; re-run the failed jobs if the cause was transient."
@@ -903,15 +1059,16 @@ jobs:
           get() { jq -r --arg k "$1" --arg f "$2" '.[$k].outputs[$f] // ""' <<<"$RESULTS"; }
           plural() { if [ "$1" = 1 ]; then echo "${2%%|*}"; else echo "${2##*|}"; fi; }
           where="the Summary page of this run"
-          declare -A section=([dependencies]=Dependencies [iac]=IaC [sast]=SAST [workflows]="CI workflows")
-          declare -A noun=([dependencies]="advisory|advisories" [iac]="misconfiguration|misconfigurations" [sast]="SAST finding|SAST findings" [workflows]="workflow finding|workflow findings")
-          declare -A threshold=([dependencies]="CVSS 7.0" [iac]="HIGH" [sast]="ERROR/HIGH" [workflows]="high")
-          [ "$FAIL_ON" = critical ] && threshold=([dependencies]="CVSS 9.0" [iac]="CRITICAL" [sast]="CRITICAL" [workflows]="high")
+          declare -A section=([dependencies]=Dependencies [iac]=IaC [sast]=SAST [workflows]="CI workflows" [sbom]="SBOM and Grype")
+          declare -A noun=([dependencies]="advisory|advisories" [iac]="misconfiguration|misconfigurations" [sast]="SAST finding|SAST findings" [workflows]="workflow finding|workflow findings" [sbom]="Grype advisory|Grype advisories")
+          declare -A threshold=([dependencies]="CVSS 7.0" [iac]="HIGH" [sast]="ERROR/HIGH" [workflows]="high" [sbom]="High")
+          [ "$FAIL_ON" = critical ] && threshold=([dependencies]="CVSS 9.0" [iac]="CRITICAL" [sast]="CRITICAL" [workflows]="high" [sbom]="Critical")
           declare -A fix=(
             [dependencies]="upgrade to a fixed version; an advisory whose vulnerable code the repository cannot reach is ignored in osv-scanner.toml with a reason and an ignoreUntil"
             [iac]="change the configuration as the resolution says; a confirmed false positive is listed in .trivyignore"
             [sast]="change the code as the rule says; a confirmed false positive gets a nosemgrep comment on its line, a path that should not be scanned goes to .semgrepignore"
             [workflows]="change the workflow as the audit says (docs.zizmor.sh/audits); a confirmed false positive gets a zizmor: ignore comment on its line"
+            [sbom]="upgrade to a fixed version; a match that does not apply is ignored in .grype.yaml at the repository root, with a reason"
           )
           fail=0
           rows=""
@@ -929,7 +1086,9 @@ jobs:
             echo "::warning title=gate report (secrets in the history)::$s secret $(plural "$s" "finding|findings") in the full history: $(get secrets detail). Reported, not blocking on $EVENT. A rotated secret that stays in the history is ignored by its fingerprint in .gitleaksignore (docs/baseline.md)."
             rows+="| secrets | $s in the full history | reported |"$'\n'
           fi
-          for k in dependencies iac sast workflows; do
+          for k in dependencies iac sast workflows sbom; do
+            # With grype: report the sbom job never blocks; it is reported below.
+            [ "$k" = sbom ] && [ "$GRYPE" = report ] && continue
             n=$(get "$k" blocking); n=${n:-0}
             if [ "$n" = 0 ]; then rows+="| $k | 0 | ok |"$'\n'; continue; fi
             what="$n $(plural "$n" "${noun[$k]}") at or above ${threshold[$k]}"
@@ -954,6 +1113,21 @@ jobs:
             if [ "$rc" != 0 ]; then d="${d:+$d; }$(get sast reported-detail)"; fi
             echo "::warning title=gate report (baseline rules, baseline-rules: report)::$rs secret and $rc SAST $(plural "$((rs + rc))" "finding|findings") of the baseline's own rules (publicly known framework default passwords): $d. Not blocking: baseline-rules is report. Full list: $where, sections Secrets and SAST."
             rows+="| baseline rules | secrets $rs, sast $rc | reported (baseline-rules: report) |"$'\n'
+          fi
+          # Grype while it is reported only (docs/baseline.md, SBOM and Grype).
+          if [ "$GRYPE" = report ]; then
+            if [ "$(jq -r '.sbom.result' <<<"$RESULTS")" != success ]; then
+              echo "::warning title=gate report (sbom did not finish, grype: report)::The job \"sbom (syft + grype)\" did not succeed, so there is no SBOM and no Grype result for this run. Not blocking: grype is report. Open the job for its log; re-run it if the cause was transient."
+              rows+="| sbom | did not finish | reported (grype: report) |"$'\n'
+            else
+              rg=$(get sbom reported); rg=${rg:-0}
+              if [ "$rg" = 0 ]; then
+                rows+="| sbom | 0 | ok |"$'\n'
+              else
+                echo "::warning title=gate report (grype, grype: report)::$rg $(plural "$rg" "${noun[sbom]}") at or above ${threshold[sbom]}: $(get sbom reported-detail). Not blocking: grype is report. Full list: $where, section ${section[sbom]}."
+                rows+="| sbom | $rg at or above ${threshold[sbom]} | reported (grype: report) |"$'\n'
+              fi
+            fi
           fi
           verdict=passed; [ "$fail" = 1 ] && verdict=failed
           summary "### Gate: $verdict" "" "| scanner | at or above the threshold | verdict |" "|---|---|---|"

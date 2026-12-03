@@ -24,6 +24,7 @@ jobs:
       defectdojo-url: ${{ vars.DEFECTDOJO_URL }}
       # enforce: true          # once the backlog is triaged
       # baseline-rules: enforce  # once the baseline's own rules find nothing (see Baseline rules)
+      # grype: enforce           # once Grype's findings are triaged (see SBOM and Grype)
     secrets:                   # explicit, never `secrets: inherit`
       DEFECTDOJO_TOKEN: ${{ secrets.DEFECTDOJO_TOKEN }}
 ```
@@ -83,6 +84,7 @@ its own `.../baseline.yml@vN`; every other unpinned reference stays a finding.
 | `runs-on` | `"ubuntu-24.04"` | runner of every job as JSON; `'["self-hosted", "linux"]'` runs on the organisation's ARC runners (Ubuntu 24.04, Docker in Docker) instead of paid GitHub-hosted minutes. Missing packages (python3-venv) are installed there; Harden-Runner audits only on GitHub-hosted runners. Only for private repositories: the organisation's runner group refuses public ones, which is right (a fork's pull request would run on our runner), and GitHub-hosted minutes are free for public repositories. |
 | `sast-pull-request` | `diff` | what Semgrep scans on a pull request: `diff` only the files the PR changes, compared with its base, and only findings the PR introduces count; `full` the whole repository at the PR's head (see *SAST scope*) |
 | `sast-push` | `off` | what Semgrep scans on a push: `off` nothing (the scheduled run scans the whole repository and is what DefectDojo records); `full` the whole repository |
+| `grype` | `report` | how Grype's findings count (see *SBOM and Grype*): `report` lists and annotates them without blocking, and a failed `sbom` job does not fail the gate; `enforce` makes them block like the other scanners' findings (with `enforce`, at `fail-on`: High/Critical), and a failed `sbom` job fails the gate. Any other value fails the gate. |
 | `sast-jobs` | `2` | Semgrep worker processes (`--jobs`), each about one CPU; without a limit Semgrep starts one per CPU it sees, on a shared runner node all of the node's CPUs |
 
 ## What runs
@@ -94,8 +96,9 @@ its own `.../baseline.yml@vN`; every other unpinned reference stays a finding.
 | iac | Trivy `config` | Dockerfile, Helm, Kubernetes, Terraform | with `enforce`: HIGH/CRITICAL |
 | sast | Semgrep `p/default` + the baseline's rules | PR: the changed files against the base, new findings (`sast-pull-request: diff`) · push: nothing (`sast-push: off`) · schedule/dispatch: whole repo; `.semgrepignore` respected | with `enforce`: ERROR/HIGH/CRITICAL; baseline-rule hits only with `baseline-rules: enforce` too |
 | workflows | zizmor | `.github/workflows/**` | with `enforce`: high |
+| sbom | Syft (CycloneDX SBOM), Grype over the SBOM | the repository as checked out: lockfiles, manifests, binaries, GitHub Actions references; `.syft.yaml` and `.grype.yaml` respected | only with `grype: enforce` and `enforce`: High/Critical (Critical for `critical`) |
 | defectdojo | `reimport-scan` | not on pull requests | — (fails red if DefectDojo rejects an upload) |
-| gate | — | — | the one check to require; names what blocked, where the full list is and what to do (see *Reading a failed run*); a scanner job that did not finish fails it |
+| gate | — | — | the one check to require; names what blocked, where the full list is and what to do (see *Reading a failed run*); a scanner job that did not finish fails it (the `sbom` job only with `grype: enforce`) |
 
 Each push / scheduled run updates one DefectDojo engagement per branch (`ci/<branch>`), one
 test per tool; findings missing from a later run are closed. A run without a Semgrep report (a push with
@@ -191,6 +194,40 @@ consumer's pull requests run it on the same shared runners. So by default:
 Scans of a pull request that a newer push to it has made obsolete are cancelled (`concurrency`, per job and pull
 request); push, scheduled and manual runs are never cancelled.
 
+## SBOM and Grype
+
+The `sbom` job runs Syft over the repository as checked out and writes a CycloneDX SBOM (`sbom.cdx.json` in the
+`baseline-sbom` artifact, kept 7 days like the other reports). Grype matches the SBOM against its own vulnerability
+database (GitHub advisories, NVD, distribution feeds), and its findings go to DefectDojo as the test `grype` (scan type
+*Anchore Grype*).
+
+Grype runs next to osv-scanner, not instead of it. They read the same lockfiles with different databases, so they
+mostly report the same advisories (one upgrade closes both), and each one catches advisories the other misses. Grype
+also checks the GitHub Actions the workflows reference, and binaries committed to the repository. What a source
+checkout cannot show: a .NET project without `packages.lock.json` gives Syft nothing to read (osv-scanner neither),
+and the packages of a built container image are not in the repository at all (*Not yet*).
+
+**Rollout.** The job is new in a v1 release that reaches every consumer at once (*Versions*), so it starts as
+report-only: with `grype: report` (the default) its findings at the threshold are annotated as warnings, listed on the
+Summary page (section *SBOM and Grype*) and uploaded to DefectDojo, and they never block; a failed `sbom` job (Grype's
+database not downloadable, for example) is a warning of the gate, not a failure. A consumer that has triaged Grype's
+findings sets `grype: enforce`; then they block with `enforce` at `fail-on`, as the other scanners' findings do. Making
+`enforce` the default is a later minor release, announced in advance.
+
+**Ignoring a match.** A match that does not apply (unreachable code, a false match) is ignored in `.grype.yaml` at the
+repository root, with a reason:
+
+```yaml
+ignore:
+  - vulnerability: GHSA-xxxx-xxxx-xxxx
+    package:
+      name: some-package
+    reason: "the vulnerable function is not called (checked 2026-12-03)"
+```
+
+A path that should not be catalogued (fixtures, vendored samples) goes to `.syft.yaml` (`exclude: ['./samples/**']`).
+An advisory that is merely inconvenient is not ignored: it is fixed, or accepted in DefectDojo.
+
 ## Reading a failed run
 
 Only the gate turns red; the scanner jobs stay green and carry the detail. Look, in this order, at:
@@ -217,17 +254,22 @@ predate the PR: an advisory published yesterday blocks every branch today. Fix i
 | sast | as the rule says | `nosemgrep: <rule-id>` on the line; a path in `.semgrepignore` |
 | baseline rules | as the rule says (*Baseline rules*) | `nosemgrep: <rule>` with the reason; gitleaks: the fingerprint in `.gitleaksignore` |
 | workflows | as the audit says ([docs.zizmor.sh/audits](https://docs.zizmor.sh/audits/)) | `# zizmor: ignore[<audit>]` on the line |
+| sbom (Grype) | upgrade to the fixed version the table shows | a match that does not apply: `.grype.yaml` with a reason (*SBOM and Grype*); merely inconvenient: accept in DefectDojo |
 
 ## Supply chain
 
 Scanners are release binaries (Semgrep: an image, pulled through the company Harbor's public proxy of Docker Hub) pinned by version and sha256 and at least
 14 days old when pinned; actions are pinned by commit SHA; no third-party scanner actions;
-no `${{ }}` inside `run:`. Reports are artifacts (public on a public repo): gitleaks runs with
+no `${{ }}` inside `run:`. The vulnerability data is fetched at run time, not pinned: osv-scanner queries osv.dev, Grype
+downloads its database from `grype.anchore.io` into the job's temporary directory (never a shared cache) and refuses one
+older than five days. Reports are artifacts (public on a public repo): gitleaks runs with
 `--redact`, TruffleHog values are replaced before upload.
 
 ## Not yet (v1.x)
 
-More of our own rules (PLAN.md §7.1; the first ones: *Baseline rules*), Trivy image scans, SBOM, gating on *new* findings only
+More of our own rules (PLAN.md §7.1; the first ones: *Baseline rules*), scans of built container images (Syft's SBOM and
+Grype on the image, which is where they find most: OS packages and runtimes that no lockfile lists), `grype: enforce` as
+the default (*SBOM and Grype*), gating on *new* findings only
 (today `enforce` blocks on every finding at the threshold, Semgrep on pull requests excepted (*SAST scope*) — start with
 `enforce: false`),
 Harden-Runner `block` mode with an egress allowlist.
