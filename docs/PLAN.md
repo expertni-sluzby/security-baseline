@@ -282,6 +282,43 @@ check the provider's access logs for use during the exposure window.
 | **External pentest** | Yearly per product (WSTG-based), plus after a major architecture change; results into DefectDojo. Required anyway for SOC 2 / ISO 27001 evidence. |
 | **SAMM** | Yearly self-assessment per team (§3); the scores drive the next year's rollout priorities. |
 
+## 8b. EU Cyber Resilience Act (CRA)
+
+Regulation (EU) 2024/2847 sets cybersecurity requirements for **products with digital elements** (software and hardware,
+including their remote data processing) made available on the EU market. In force since 2024-12-10; the reporting
+obligations (Art. 14) apply since **2026-09-11**, also to products already on the market; everything else applies from
+**2027-12-11**. Pure SaaS is outside it (NIS2 covers that), and so is open source supplied outside a commercial activity.
+
+**Whether it applies is decided per product, not here** (§12, item 6): a product we place on the market (sold or
+installed software, an agent running on a customer host, an app) is in scope; a service we only operate may not be.
+For a product in scope, the manufacturer must meet Annex I and Art. 13–14, and the baseline is part of the evidence. It
+is not the whole of compliance: conformity assessment, the technical documentation (Annex VII), the EU declaration of
+conformity and the CE marking stay with the product.
+
+Mapping, as of 2026-12 (✅ covered, ◐ partly, ✗ not covered by this plan):
+
+| CRA requirement | Here | Status |
+|---|---|---|
+| Annex I Part I: product properties (secure by default, access control, confidentiality and integrity, minimal attack surface, logging, …) | ASVS 5.0 Level 2 (§3) is the yardstick; each consumer's profile declares its chapters. L1 SAST, L2 I1–I4, L3 probe produce the evidence for access control and attack surface; encryption at rest, logging and secure deletion have no mechanical check yet | ◐ |
+| Annex I Part I (2)(a): no known exploitable vulnerabilities when placed on the market | L1 osv-scanner and Grype gate on High/Critical, but on pull requests, not on the build that is released; built images are not scanned yet (§7.1) | ◐ |
+| Annex I Part II (1): identify components; SBOM in a common machine-readable format, at least top-level dependencies | Syft's CycloneDX SBOM of the repository (§7.1). Missing: an SBOM per released build and image, kept with the release | ◐ |
+| Art. 13(13): technical documentation (the SBOM included) kept 10 years or for the support period, whichever is longer | the `baseline-sbom` artifact is kept 7 days; nothing archives it per release | ✗ |
+| Art. 13(5): due diligence on third-party components, open source included | L1 dependency scanning, SBOM, Grype over GitHub Actions references | ✅ |
+| Art. 13(6): report a vulnerability found in a component to its maintainer | §8 step 2 (variant hunt) finds them; nobody is told to report upstream | ✗ |
+| Art. 13(2–3): documented cybersecurity risk assessment | lightweight threat modeling (§8a), only for new services and trust boundaries | ◐ |
+| Annex I Part II (2): remediate without delay; security fixes separate from feature updates where feasible | finding lifecycle and SLA (§8), DefectDojo (§9); the SLA values are still open (§12) | ◐ |
+| Annex I Part II (3): regular security tests and reviews | L1–L4, yearly external pentest (§8a) | ✅ |
+| Annex I Part II (4): disclose fixed vulnerabilities publicly (description, affected versions, impact, severity, remedy) | no security advisories per product | ✗ |
+| Annex I Part II (5–6): coordinated vulnerability disclosure policy; a contact address for reports | no `SECURITY.md` / CVD policy in the consumer contract (§5) | ✗ |
+| Annex I Part II (7–8): updates distributed securely, without delay, free of charge | release provenance (§6, item 7) covers this repository's artifacts only; product releases are outside the plan | ✗ |
+| Art. 13(8): support period, as a rule at least 5 years, stated to users | product decision, not tooling | ✗ |
+| Art. 14: actively exploited vulnerability or severe incident reported to the CSIRT coordinator and ENISA through the single reporting platform: early warning 24 h, notification 72 h, final report 14 days after a fix is available (an incident: 1 month after the notification); users informed | the Critical SLA (24 h, §8) is about fixing, not reporting; no reporting procedure, owner or on-call | ✗ |
+
+What the plan can take on, in order: an SBOM per release kept for the support period (L1, with the build); the release
+build gated on no known High/Critical; `SECURITY.md` with a CVD policy and contact in the consumer contract (§5), checked
+by L1; a reporting procedure for Art. 14 next to §8, with an owner per product. The rest (support period, conformity
+assessment, CE marking) is the product owners' and needs a legal reading per product.
+
 ## 9. DefectDojo — self-hosted (decided 2026-10-20)
 
 DefectDojo will hold every organization's open vulnerabilities — it is the most sensitive system
@@ -339,6 +376,8 @@ docs/                   PLAN.md (this), decisions/
 5. GitHub App for the release workflow (tag creation, §6).
 3. Licensing GitHub Secret Protection / Code Security for private consumer repos (optional).
 4. SLA values in §8.
+6. CRA applicability per product (§8b): which products are products with digital elements placed on the EU market,
+   their CRA category, and who owns the Art. 14 reporting for each.
 
 ## Sources
 
@@ -355,5 +394,6 @@ docs/                   PLAN.md (this), decisions/
 - zizmor at scale (Grafana) — https://grafana.com/blog/2025/06/25/how-to-detect-vulnerable-github-actions-at-scale-with-zizmor/
 - StepSecurity Harden-Runner / secure workflow — https://docs.stepsecurity.io/orchestrate-security/secure-workflow
 - GitHub artifact attestations — https://docs.github.com/actions/security-guides/using-artifact-attestations-to-establish-provenance-for-builds
+- EU Cyber Resilience Act, Regulation (EU) 2024/2847 — https://eur-lex.europa.eu/eli/reg/2024/2847/oj
 - NIST SSDF — https://www.nist.gov/document/eo-14028-presentation-nist-secure-software-development-framework-ssdf
 - Security champions — https://appsecsanta.com/application-security/security-champions-guide
