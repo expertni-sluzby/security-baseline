@@ -15,6 +15,7 @@ Last checked: **2026-12-03** (code search, see below). `v1` points at the latest
 | `expertni-sluzby/es-libraries` | `.github/workflows/security.yml` | `v1` | ARC `["self-hosted", "linux"]` | repository name |
 | `expertni-sluzby/orion-roadmap` | `.github/workflows/security.yml` | `v1` | ARC `["self-hosted", "linux"]` | repository name |
 | `expertni-sluzby/gitops-clusters` | `.github/workflows/security.yml` | `v1` | ARC `["self-hosted", "linux"]` | repository name |
+| `expertni-sluzby/gitops-wazuh` | `.github/workflows/security.yml` | `v1` | ARC `["self-hosted", "linux"]` | repository name |
 | `expertni-sluzby/owl-deployment-platform` | `.github/workflows/security.yml` | `v1` | ARC `["self-hosted", "linux"]` | repository name |
 | `expertni-sluzby/owl-management-portal` | `.github/workflows/security.yml` | `v1` | ARC `["self-hosted", "linux"]` | repository name |
 | `expertni-sluzby/owl-plugins` | `.github/workflows/security.yml` | `v1` | GitHub-hosted `ubuntu-24.04` (default; a public repository) | none (no `defectdojo-url`: a public repository's logs must not show its address) |
