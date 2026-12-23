@@ -86,6 +86,7 @@ its own `.../baseline.yml@vN`; every other unpinned reference stays a finding.
 | `sast-push` | `off` | what Semgrep scans on a push: `off` nothing (the scheduled run scans the whole repository and is what DefectDojo records); `full` the whole repository |
 | `grype` | `report` | how Grype's findings count (see *SBOM and Grype*): `report` lists and annotates them without blocking, and a failed `sbom` job does not fail the gate; `enforce` makes them block like the other scanners' findings (with `enforce`, at `fail-on`: High/Critical), and a failed `sbom` job fails the gate. Any other value fails the gate. |
 | `sast-jobs` | `2` | Semgrep worker processes (`--jobs`), each about one CPU; without a limit Semgrep starts one per CPU it sees, on a shared runner node all of the node's CPUs |
+| `maven-registry` | empty | mirror of Maven Central that osv-scanner reads poms from (see *Maven mirror*); empty = Maven Central |
 
 ## What runs
 
@@ -193,6 +194,14 @@ consumer's pull requests run it on the same shared runners. So by default:
 
 Scans of a pull request that a newer push to it has made obsolete are cancelled (`concurrency`, per job and pull
 request); push, scheduled and manual runs are never cancelled.
+
+### Maven mirror
+
+osv-scanner reads the parent and dependency poms of a `pom.xml` from Maven Central. Self-hosted runners share one
+address, and Maven Central answers such an address with 429; the `dependencies` job then crashes and blocks the pull
+request although nothing is wrong with it. A consumer whose runners have a mirror next to them passes its URL in
+`maven-registry` (without a trailing path to an artifact, e.g. `http://<mirror>/maven2`). The job first asks the mirror
+for one pom and reads Maven Central when it does not answer. The advisories come from osv.dev either way.
 
 ## SBOM and Grype
 
