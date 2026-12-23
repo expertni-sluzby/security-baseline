@@ -1,6 +1,4 @@
-SBOM ze Syftu a Grype (zatím jen hlásí)
-Nový job `sbom (syft + grype)`: Syft z checkoutu repozitáře vytvoří CycloneDX SBOM (`sbom.cdx.json` v artefaktu `baseline-sbom`) a Grype ho porovná se svou databází zranitelností (GitHub advisories, NVD). Nálezy jdou do DefectDojo jako test `grype` a na stránku Summary do sekce *SBOM and Grype*. Grype běží vedle osv-scanneru, ne místo něj: čtou stejné lockfily, ale s jinou databází, takže každý najde i něco, co ten druhý nezná. Grype navíc kontroluje GitHub Actions použité ve workflow a binárky v repozitáři.
+minor: Zrcadlo Maven Central pro osv-scanner
+Nový volitelný vstup `maven-registry`: adresa zrcadla Maven Central, ze kterého osv-scanner čte soubory `pom.xml` rodičů a závislostí. Self-hosted runnery mají jednu společnou adresu a Maven Central jí při větším provozu odpovídá 429. Job `dependencies` pak spadl a zablokoval pull request, i když v něm nic špatně nebylo.
 
-Nový vstup `grype` má výchozí hodnotu `report`. Nálezy se tedy jen hlásí (varování, Summary, DefectDojo) a nic neblokují. Ani pád jobu `sbom`, například když nejde stáhnout databáze Grype, gate neshodí. Konzument, který nálezy prošel, nastaví `grype: enforce` a od té chvíle blokují s `enforce: true` od `fail-on` (High/Critical), stejně jako ostatní scannery. Kdy se `enforce` stane výchozím, oznámíme předem. Nálezy, které se repozitáře netýkají, se ignorují v `.grype.yaml` v kořeni repozitáře i s důvodem. Cesty, které Syft nemá katalogizovat, patří do `.syft.yaml`. Postup popisuje docs/baseline.md v sekci *SBOM and Grype*.
-
-Syft 1.57.2 a Grype 0.122.1 jsou připnuté verzí i sha256. Self-test tohoto repozitáře běží s `grype: enforce`.
+Výchozí hodnota je prázdná a pro konzumenty, kteří vstup nenastaví, se nic nemění. Když zadané zrcadlo neodpovídá, čte se z Maven Central jako dosud. Zranitelnosti se dál berou z osv.dev, zrcadlo na nálezy nemá vliv.

@@ -88,6 +88,13 @@ on:
           docs/baseline.md, "SBOM and Grype".
         type: string
         default: report
+      maven-registry:
+        description: >-
+          Mirror of Maven Central that osv-scanner reads parent and dependency poms from, e.g. a cache next to
+          self-hosted runners that share one address (Maven Central answers such an address with 429). Used only when
+          it answers; otherwise, and by default, Maven Central. See docs/baseline.md, "Maven mirror".
+        type: string
+        default: ""
     secrets:
       DEFECTDOJO_TOKEN:
         required: false
@@ -346,15 +353,26 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/osv-scanner"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: osv-scanner
+        env:
+          MAVEN_REGISTRY: ${{ inputs.maven-registry }}
         run: |
           set -euo pipefail
           mkdir -p reports
+          registry=()
+          if [ -n "$MAVEN_REGISTRY" ]; then
+            # any pom that never changes: does the mirror deliver?
+            if curl -fsS --max-time 10 -o /dev/null "${MAVEN_REGISTRY%/}/org/apache/apache/33/apache-33.pom"; then
+              registry=(--maven-registry "${MAVEN_REGISTRY%/}")
+            else
+              echo "The Maven mirror does not answer; osv-scanner reads Maven Central."
+            fi
+          fi
           # osv-scanner reads an osv-scanner.toml only next to each lockfile; the repository's root one (its list
           # of ignored advisories) is passed explicitly, so that it covers the lockfiles in subdirectories too.
           config=()
           [ -f osv-scanner.toml ] && config=(--config osv-scanner.toml)
           set +e
-          osv-scanner scan source --recursive "${config[@]}" --format json --output-file reports/osv.json .
+          osv-scanner scan source --recursive "${config[@]}" "${registry[@]}" --format json --output-file reports/osv.json .
           rc=$?
           set -e
           # 0 = clean, 1 = vulnerabilities found, 128 = no lockfiles; anything else is a crash.
