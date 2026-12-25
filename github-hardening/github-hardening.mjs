@@ -17,6 +17,14 @@
 //        offline, no token, no request: every action and reusable workflow outside the repository that the workflow
 //        files of <directory> use is allowed by allowedActionPatterns (GitHub's own: by github_owned_allowed), and every
 //        action is pinned to a full commit SHA; exit 0 when all are, 3 when one is not, 1 on an error
+//   node github-hardening.mjs --overview <organization> [--config <file>] [--required-check <context>] [--json <file>]
+//        read only, GET only, no configuration needed: every repository of the organization (archived ones listed, not
+//        read) against the target of this script, one table repository x column with ok, differs, manual, unreadable,
+//        n/a; the organization's rows; a closing summary per column; --json writes the same as JSON (mode 0600: the
+//        report lists weaknesses of private repositories). --config marks the repositories it names as managed and
+//        judges them against their configured rulesets (and gives the required check and its App). Exit 0 whenever
+//        the overview completed, whatever it shows (visibility, not enforcement); 1 when it did not see everything (an
+//        error, the rate limit, a list longer than it reads), after printing what it read
 //
 // Only an owner of the organization runs it, with their own `gh` login, from a pinned commit of this file that they
 // have read (README). Every non-GET request goes through writeAllowed() (below), which accepts only the exact shapes
@@ -98,6 +106,22 @@
 //          the approval field, FORK_PRIVATE_BODY)
 //   GET|PUT /orgs/{org}/actions/permissions/workflow
 //          #get-default-workflow-permissions-for-an-organization, #set-default-workflow-permissions-for-an-organization
+// Read only by --overview, read 25 Dec 2026 (same API version):
+//   GET    /orgs/{org}/repos?type=all           all pages (per_page 100, page; the next page while the Link header
+//          names rel="next"); each item has archived, visibility, private, default_branch and security_and_analysis
+//   GET    /repos/{owner}/{repo}/rules/branches/{branch}   https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch
+//          (the active rules of every level, the organization's rulesets included; evaluate and disabled are not returned)
+//   GET    /repos/{owner}/{repo}/branches/{branch}/protection   https://docs.github.com/en/rest/branches/branch-protection#get-branch-protection
+//          (classic protection; 404 "Branch not protected" when there is none)
+//   GET    /repos/{owner}/{repo}/rulesets?includes_parents=true&targets=tag and .../rulesets/{id}?includes_parents=true
+//   GET    /repos/{owner}/{repo}/contents/.github/workflows and .../contents/.github/workflows/{file} (default branch)
+//   GET    /orgs/{org}/actions/permissions, .../selected-actions, .../fork-pr-contributor-approval,
+//          .../fork-pr-workflows-private-repos   https://docs.github.com/en/rest/actions/permissions (admin:org)
+//   GET    /orgs/{org}/rulesets                 https://docs.github.com/en/rest/orgs/rules#get-all-organization-repository-rulesets
+//   GET    /apps/{app_slug}                     the App of the required check, as --check resolves it
+//   The rate limit: x-ratelimit-remaining and x-ratelimit-reset; 403 or 429 with remaining 0, or with retry-after, is
+//   the limit (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). The overview stops
+//   without retrying.
 // No REST endpoint sets the organization's policy for personal access tokens (fine-grained: approval, maximum
 // lifetime; classic: restriction): https://docs.github.com/en/rest/orgs/personal-access-tokens lists only requests,
 // tokens and revocations. Those rows are "manual".
@@ -110,7 +134,7 @@
 // exactly http://127.0.0.1:<port>; the token then still comes from whatever `gh` is first on PATH (the test puts a fake
 // there).
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { join, relative, resolve } from 'node:path';
@@ -121,7 +145,7 @@ const API_VERSION = '2026-03-10';
 const MAX_BODY_BYTES = 1024 * 1024;
 const TEST_BASE_URL = 'GITHUB_HARDENING_TEST_BASE_URL';
 const README = 'the README of github-hardening in security-baseline';
-const USAGE = 'usage: node github-hardening.mjs --config <file> --check | --config <file> --only <actions|repository|rulesets|org> [--only <stage> ...] [--yes] | --config <file> --check-workflows <directory>';
+const USAGE = 'usage: node github-hardening.mjs --config <file> --check | --config <file> --only <actions|repository|rulesets|org> [--only <stage> ...] [--yes] | --config <file> --check-workflows <directory> | --overview <organization> [--config <file>] [--required-check <context>] [--json <file>]';
 /**
  * The stages of an applying run. Each run names its stages with --only; there is no run of everything. The rulesets
  * never share a run with the Actions policy: the required check must first pass under the new policy (README, order of
@@ -1087,6 +1111,20 @@ function usesOf(text) {
 }
 
 /**
+ * The problems of one reference that is not local (`./`): a docker:// image must be pinned to a sha256 digest; any
+ * other action or reusable workflow must be GitHub's own or match `patterns`, and an action (not a reusable workflow)
+ * must be pinned to a full 40-hex commit SHA.
+ */
+export function refProblems(ref, patterns) {
+  if (ref.startsWith('docker://')) return /@sha256:[0-9a-f]{64}$/.test(ref) ? [] : ['not pinned to a sha256 digest'];
+  const problems = [];
+  const reusable = ref.includes('/.github/workflows/');
+  if (!/^(actions|github)\//.test(ref) && !patterns.some((p) => patternMatches(p, ref))) problems.push('not in allowedActionPatterns');
+  if (!reusable && !/@[0-9a-f]{40}$/.test(ref)) problems.push('not pinned to a full commit SHA');
+  return problems;
+}
+
+/**
  * Every `uses` of the workflow files (`*.yml`, `*.yaml`) of `dir` (a repository's `.github/workflows`), and of every
  * local action (`./path`, its `action.yml` or `action.yaml`) they use, recursively, judged against the configuration:
  * GitHub's own actions (actions/, github/) are allowed by github_owned_allowed; any other action or reusable workflow
@@ -1116,18 +1154,670 @@ export function workflowFindings(dir, cfg) {
             judge(relative(root, actionFile), readFileSync(actionFile, 'utf8'));
           }
         }
-      } else if (ref.startsWith('docker://')) {
-        if (!/@sha256:[0-9a-f]{64}$/.test(ref)) problems.push('not pinned to a sha256 digest');
-      } else {
-        const reusable = ref.includes('/.github/workflows/');
-        if (!/^(actions|github)\//.test(ref) && !patterns.some((p) => patternMatches(p, ref))) problems.push('not in allowedActionPatterns');
-        if (!reusable && !/@[0-9a-f]{40}$/.test(ref)) problems.push('not pinned to a full commit SHA');
-      }
+      } else problems.push(...refProblems(ref, patterns));
       found.push({ file, ref: ref ?? '(unreadable)', problems });
     }
   };
   for (const file of readdirSync(dir).filter((f) => /\.ya?ml$/.test(f)).sort()) judge(file, readFileSync(join(dir, file), 'utf8'));
   return found;
+}
+
+// --- the organization overview (read only) -------------------------------------------------------------------------
+//
+// --overview <organization> reads every repository of one organization and shows, per repository, whether it meets
+// the target of this script, without a configuration and without any write. It is visibility, not enforcement: the
+// exit code is 0 whenever the overview completed, whatever it shows. It sends only GET (apiClient() refuses anything
+// else without the write guard, and the overview never calls guarded()).
+
+/** The columns of the overview table: a key (the JSON) and a title (the text table). */
+export const OVERVIEW_COLUMNS = Object.freeze([
+  Object.freeze({ key: 'defaultBranch', title: 'default branch' }),
+  Object.freeze({ key: 'requiredCheck', title: 'required check' }),
+  Object.freeze({ key: 'releaseTags', title: 'release tags' }),
+  Object.freeze({ key: 'workflowToken', title: 'workflow token' }),
+  Object.freeze({ key: 'actionsPolicy', title: 'Actions policy' }),
+  Object.freeze({ key: 'forkPullRequests', title: 'fork pull requests' }),
+  Object.freeze({ key: 'secretScanning', title: 'secret scanning' }),
+  Object.freeze({ key: 'baselineCaller', title: 'baseline caller' }),
+  Object.freeze({ key: 'pinnedActions', title: 'pinned actions' }),
+]);
+export const OVERVIEW_STATUSES = Object.freeze(['ok', 'differs', 'manual', 'unreadable', 'n/a']);
+export const DEFAULT_REQUIRED_CHECK = 'baseline / gate';
+export const DEFAULT_CHECK_APP = 'github-actions';
+export const BASELINE_REPOSITORY = 'expertni-sluzby/security-baseline';
+/** A release-style tag: without --config, a tag ruleset must cover it to protect the release tags. */
+export const RELEASE_TAG = 'refs/tags/v1.2.3';
+/** The overview stops, without retrying, before a request when fewer requests than this are left of the rate limit. */
+export const RATE_LIMIT_RESERVE = 50;
+const MAX_PAGES = 100;
+const MAX_WORKFLOW_FILES = 100;
+const MAX_TAG_RULESETS = 20;
+const ORG_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const CHECK_NAME = /^[A-Za-z0-9 ._/-]{1,100}$/;
+
+/** GitHub's rate limit is (nearly) used up: the overview stops and prints what it has read. */
+class RateLimited extends Stop {}
+
+/** One cell: a status of OVERVIEW_STATUSES and the current value as one line of text. */
+const cell = (status, current, note) => ({ status, current: String(current).replace(/[|\r\n]+/g, '/').slice(0, 500), ...(note ? { note } : {}) });
+const unreadableCell = (answer) => cell('unreadable', answer ? reason(answer) : 'not read');
+
+/**
+ * GET only, with the rate limit in view: before each request it stops when fewer than RATE_LIMIT_RESERVE requests are
+ * left (x-ratelimit-remaining of the last answer), and it stops at the first answer that says the primary or a
+ * secondary rate limit is exceeded (403 or 429 with x-ratelimit-remaining 0, a retry-after header, or a message about
+ * the rate limit). It never retries
+ * (https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
+ */
+function overviewReader(api, token) {
+  const limit = { remaining: null, reset: null, requests: 0 };
+  const resetText = () => (limit.reset ? new Date(limit.reset * 1000).toISOString() : 'the reset of the limit');
+  const get = async (path) => {
+    if (limit.remaining !== null && limit.remaining < RATE_LIMIT_RESERVE) {
+      throw new RateLimited(`only ${limit.remaining} requests are left of the token's rate limit (the overview keeps ${RATE_LIMIT_RESERVE}); stopped without retrying; run it again after ${resetText()}`);
+    }
+    const answer = await api('GET', path, { token });
+    limit.requests += 1;
+    const remainingHeader = answer.headers?.['x-ratelimit-remaining'];
+    if (typeof remainingHeader === 'string' && /^[0-9]+$/.test(remainingHeader)) limit.remaining = Number(remainingHeader);
+    const resetHeader = answer.headers?.['x-ratelimit-reset'];
+    if (typeof resetHeader === 'string' && /^[0-9]+$/.test(resetHeader)) limit.reset = Number(resetHeader);
+    const retryAfter = answer.headers?.['retry-after'];
+    if ((answer.status === 403 || answer.status === 429)
+      && (limit.remaining === 0 || retryAfter !== undefined || /rate limit/i.test(answer.json?.message ?? ''))) {
+      throw new RateLimited(`GET ${path.split('?')[0]}: ${reason(answer)}: GitHub's rate limit; stopped without retrying; run it again after ${retryAfter !== undefined ? `${String(retryAfter).slice(0, 20)} s` : resetText()}`);
+    }
+    return answer;
+  };
+  return { get, limit };
+}
+
+/**
+ * Every page of a list (per_page 100). The next page is asked for while the Link header names rel="next" (or, without
+ * a Link header, while a page is full); the URL in the header is never followed, only the page number counts up.
+ * Returns { answer, items } (items null when a page could not be read; partial: the items of the pages before it) or
+ * { answer: null, items, truncated: true }
+ * after MAX_PAGES pages: the list is longer than the overview reads, and the caller marks the overview incomplete. A
+ * Stop on the way (the rate limit) carries the items read so far as `partial`.
+ */
+async function getPages(get, path) {
+  const items = [];
+  for (let page = 1; page <= MAX_PAGES; page += 1) {
+    let answer;
+    try {
+      answer = await get(`${path}${path.includes('?') ? '&' : '?'}per_page=100&page=${page}`);
+    } catch (error) {
+      if (error instanceof Stop) error.partial = items;
+      throw error;
+    }
+    if (answer.status !== 200 || !Array.isArray(answer.json)) return { answer, items: null, partial: items };
+    items.push(...answer.json);
+    const link = answer.headers?.link;
+    const next = typeof link === 'string' ? /<[^>]*>\s*;\s*rel="next"/.test(link) : answer.json.length >= 100;
+    if (!next || !answer.json.length) return { answer, items };
+  }
+  return { answer: null, items, truncated: true };
+}
+const TRUNCATED = `more than ${MAX_PAGES} pages of 100, not all read`;
+
+/**
+ * What protects the default branch: the active rules that apply to it at any level (GET rules/branches/{branch}: a
+ * repository's and the organization's rulesets) and its classic branch protection (or null). A required check is
+ * { context, appId }: appId is the App whose check runs alone satisfy it (integration_id of a rule, app_id of classic
+ * protection), null when any source may (a commit status that any token with write access can post).
+ */
+export function branchFacts(rules, classic) {
+  const facts = { pullRequest: false, approvals: 0, lastPush: false, staleDismissed: false, codeOwners: false, noForcePush: false, noDeletion: false, checks: [], sources: [] };
+  const approvals = (n) => {
+    if (Number.isSafeInteger(n)) facts.approvals = Math.max(facts.approvals, n);
+  };
+  const check = (context, appId) => {
+    if (typeof context !== 'string') return;
+    const id = Number.isSafeInteger(appId) ? appId : null;
+    if (!facts.checks.some((c) => c.context === context && c.appId === id)) facts.checks.push({ context, appId: id });
+  };
+  if (Array.isArray(rules) && rules.length) {
+    facts.sources.push('ruleset');
+    for (const rule of rules) {
+      const p = rule?.parameters ?? {};
+      if (rule?.type === 'pull_request') {
+        facts.pullRequest = true;
+        approvals(p.required_approving_review_count);
+        if (p.require_last_push_approval === true) facts.lastPush = true;
+        if (p.dismiss_stale_reviews_on_push === true) facts.staleDismissed = true;
+        if (p.require_code_owner_review === true) facts.codeOwners = true;
+      } else if (rule?.type === 'non_fast_forward') facts.noForcePush = true;
+      else if (rule?.type === 'deletion') facts.noDeletion = true;
+      else if (rule?.type === 'required_status_checks') for (const c of p.required_status_checks ?? []) check(c?.context, c?.integration_id);
+    }
+  }
+  if (isObject(classic)) {
+    facts.sources.push('classic protection');
+    const reviews = classic.required_pull_request_reviews;
+    if (isObject(reviews)) {
+      facts.pullRequest = true;
+      approvals(reviews.required_approving_review_count);
+      if (reviews.require_last_push_approval === true) facts.lastPush = true;
+      if (reviews.dismiss_stale_reviews === true) facts.staleDismissed = true;
+      if (reviews.require_code_owner_reviews === true) facts.codeOwners = true;
+    }
+    if (classic.allow_force_pushes?.enabled === false) facts.noForcePush = true;
+    if (classic.allow_deletions?.enabled === false) facts.noDeletion = true;
+    const rsc = classic.required_status_checks;
+    // checks carries the App of each context; contexts (the older field) names the same checks without it.
+    if (Array.isArray(rsc?.checks)) for (const c of rsc.checks) check(c?.context, c?.app_id);
+    for (const c of rsc?.contexts ?? []) if (!facts.checks.some((x) => x.context === c)) check(c, null);
+  }
+  return facts;
+}
+
+const BRANCH_KINDS = ['protection', 'review', 'minimal'];
+
+/**
+ * The default branch against its target. `kinds`: the ruleset kinds the configuration gives a managed repository
+ * (null: not managed). Not managed: a pull request with at least 1 approval, no force push, no deletion (the review
+ * settings that the review ruleset of --check adds, last push approval, stale approvals dismissed and code owner
+ * review, are not judged). Managed: as its configured kinds, the review settings included when it has review;
+ * protection alone needs a pull request without approval, minimal only no force push and no deletion.
+ */
+export function defaultBranchCell(facts, kinds = null, problem = null) {
+  if (kinds && !kinds.some((k) => BRANCH_KINDS.includes(k))) return cell('n/a', 'no ruleset of the default branch in the configuration');
+  const need = [];
+  if (!kinds || kinds.includes('protection') || kinds.includes('review')) need.push(['pull request required', facts.pullRequest]);
+  if (!kinds || kinds.includes('review')) need.push(['at least 1 approval', facts.approvals >= 1]);
+  if (kinds?.includes('review')) need.push(['last push approved by another', facts.lastPush], ['stale approvals dismissed', facts.staleDismissed], ['code owner review', facts.codeOwners]);
+  need.push(['force push blocked', facts.noForcePush], ['deletion blocked', facts.noDeletion]);
+  const missing = need.filter(([, ok]) => !ok).map(([what]) => what);
+  const found = facts.sources.length
+    ? `${facts.pullRequest ? `pull request required, ${facts.approvals} approval(s)` : 'no pull request required'}, force push ${facts.noForcePush ? 'blocked' : 'allowed'}, deletion ${facts.noDeletion ? 'blocked' : 'allowed'} (${facts.sources.join(' + ')})`
+    : 'no protection found';
+  const text = missing.length ? `${found}; missing: ${missing.join(', ')}` : found;
+  if (!missing.length) return cell('ok', text);
+  return problem ? cell('unreadable', `${text}; ${problem}`) : cell('differs', text);
+}
+
+/**
+ * The required check as --check requires it: the entry that hardenedRule() puts into the protection ruleset,
+ * { context, integration_id } with the id of the App requiredCheck.appSlug, so that only a check run of that App
+ * satisfies it. null when the App could not be resolved.
+ */
+export function requiredCheckTarget(context, appId) {
+  if (!Number.isSafeInteger(appId)) return null;
+  return hardenedRule('required_status_checks', null, { requiredCheck: { context } }, appId, 'protection').parameters.required_status_checks.at(-1);
+}
+
+/**
+ * The required check among the checks the default branch requires: ok only when it is required from the App of the
+ * target (a context that any source may satisfy differs). n/a for a managed repository without a protection ruleset.
+ */
+export function requiredCheckCell(facts, target, { kinds = null, problem = null, appProblem = null, context = target?.context } = {}) {
+  if (kinds && !kinds.includes('protection')) return cell('n/a', 'no protection ruleset in the configuration');
+  const text = facts.checks.length ? `required: ${facts.checks.map((c) => `${c.context} (${c.appId === null ? 'any source' : `app ${c.appId}`})`).join(', ')}` : 'no required check';
+  if (!target) return cell('unreadable', `${text}; the App of the required check: ${appProblem ?? 'not resolved'}`);
+  if (facts.checks.some((c) => sameJson({ context: c.context, integration_id: c.appId }, target))) return cell('ok', text);
+  const loose = facts.checks.some((c) => c.context === context) ? `; "${context}" is not required from app ${target.integration_id}` : '';
+  return problem ? cell('unreadable', `${text}${loose}; ${problem}`) : cell('differs', `${text}${loose}`);
+}
+
+/**
+ * Release tags: an active tag ruleset as --check sets the ruleset tags: deletion, non_fast_forward and update
+ * (without fetch and merge); on the release tags (`patterns` of the configuration for a managed repository, else an
+ * include that covers RELEASE_TAG: ~ALL, refs/tags/v*, v*, refs/tags/*, ...); no excluded ref (rulesetBody() drops exclusions); no bypass (a ruleset whose bypass_actors
+ * GitHub did not return cannot be judged). `patterns` null: not managed; false: managed without a tags ruleset (n/a).
+ */
+export function releaseTagsCell(rulesets, patterns = null, problem = null) {
+  if (patterns === false) return cell('n/a', 'no tags ruleset in the configuration');
+  let ok = false;
+  let unknownBypass = false;
+  const parts = rulesets.map((r) => {
+    const rules = Array.isArray(r?.rules) ? r.rules : [];
+    const include = Array.isArray(r?.conditions?.ref_name?.include) ? r.conditions.ref_name.include : [];
+    const exclude = Array.isArray(r?.conditions?.ref_name?.exclude) ? r.conditions.ref_name.exclude : [];
+    const lacks = ['deletion', 'non_fast_forward', 'update'].filter((t) => !rules.some((x) => x?.type === t)).map((t) => `no ${t} rule`);
+    if (rules.some((x) => x?.type === 'update' && x.parameters?.update_allows_fetch_and_merge === true)) lacks.push('update allows fetch and merge');
+    if (patterns) {
+      const absent = patterns.filter((p) => !include.includes(p));
+      if (absent.length) lacks.push(`does not include ${absent.join(', ')}`);
+    } else if (!include.length) lacks.push('includes no tag');
+    else if (!include.some((p) => p === '~ALL' || patternMatches(p, RELEASE_TAG) || patternMatches(p, RELEASE_TAG.slice('refs/tags/'.length)))) lacks.push(`does not cover release tags (${RELEASE_TAG})`);
+    if (exclude.length) lacks.push(`excludes ${exclude.join(', ')}`);
+    let bypassUnknown = false;
+    if (!Array.isArray(r?.bypass_actors)) {
+      bypassUnknown = true;
+      lacks.push('bypass actors not returned');
+    } else if (r.bypass_actors.length) lacks.push(`bypass ${r.bypass_actors.map((a) => `${a?.actor_type} (${a?.bypass_mode})`).join(', ')}`);
+    if (!lacks.length) ok = true;
+    else if (bypassUnknown && lacks.length === 1) unknownBypass = true;
+    return `${r?.name ?? 'unnamed'} on ${include.join(', ') || 'no tag'}${lacks.length ? `: ${lacks.join(', ')}` : ''}`;
+  });
+  const text = parts.join('; ') || 'no active tag ruleset';
+  if (ok) return cell('ok', text);
+  if (problem || unknownBypass) return cell('unreadable', problem ? `${text}; ${problem}` : text);
+  return cell('differs', text);
+}
+
+/**
+ * The workflow files of a repository ({ path, text }, read from its default branch) and the ones that could not be
+ * read (text): whether one of them calls the baseline (a `uses` of BASELINE_REPOSITORY), and how many `uses` the
+ * offline check (refProblems(), usesOf()) finds not pinned. As --check-workflows, an action must be pinned to a full
+ * commit SHA and an image to a sha256 digest; a reusable workflow is not judged for pinning (its ref is shown), and
+ * local actions (`./`) are not followed: their files would need more requests.
+ */
+export function workflowCells(files, unreadable = []) {
+  const callers = [];
+  const unpinned = [];
+  const reusable = [];
+  let total = 0;
+  let unreadableUses = 0;
+  let local = 0;
+  for (const f of files) {
+    for (const ref of usesOf(f.text)) {
+      total += 1;
+      if (ref === null) unreadableUses += 1;
+      else if (ref.startsWith('./')) local += 1;
+      else {
+        if (ref.toLowerCase().startsWith(`${BASELINE_REPOSITORY}/`)) callers.push(`${f.path}: ${ref}`);
+        if (refProblems(ref, []).some((p) => p.startsWith('not pinned'))) unpinned.push(`${f.path}: ${ref}`);
+        else if (ref.includes('/.github/workflows/')) reusable.push(ref);
+      }
+    }
+  }
+  const notRead = unreadable.length ? `; not read: ${unreadable.join(', ')}` : '';
+  let baselineCaller;
+  if (callers.length) baselineCaller = cell('ok', callers.join(', '));
+  else if (unreadable.length) baselineCaller = cell('unreadable', `no caller in the files read${notRead}`);
+  else baselineCaller = cell('differs', files.length ? `no workflow uses ${BASELINE_REPOSITORY}` : 'no workflow file');
+  let pinnedActions;
+  const skipped = [...new Set(reusable)];
+  const skippedNote = skipped.length ? `${skipped.length} reusable workflow(s) not judged for pinning` : null;
+  const notes = `${skipped.length ? `; ${skippedNote}: ${skipped.join(', ')}` : ''}${local ? `; ${local} local action(s) not followed` : ''}`;
+  if (!files.length && !unreadable.length) pinnedActions = cell('n/a', 'no workflow file');
+  else if (unpinned.length || unreadableUses) {
+    const parts = [];
+    if (unpinned.length) parts.push(`${unpinned.length} not pinned: ${unpinned.slice(0, 5).join(', ')}${unpinned.length > 5 ? ', ...' : ''}`);
+    if (unreadableUses) parts.push(`${unreadableUses} uses this check cannot read`);
+    pinnedActions = cell('differs', `${parts.join('; ')}${notes}${notRead}`);
+  } else if (unreadable.length) pinnedActions = cell('unreadable', `${total} uses, the actions pinned in the files read${notes}${notRead}`);
+  else pinnedActions = cell('ok', `${total} uses, every action pinned${notes}`, skippedNote);
+  return { baselineCaller, pinnedActions };
+}
+
+/**
+ * The target of a repository: the configured ruleset kinds and tag patterns when --config names it with its id
+ * (managed), else null (the default target, README).
+ */
+function overviewTarget(cfg, repo) {
+  const match = cfg?.repositories.find((c) => c.name === repo.name && c.id === repo.id);
+  if (!match) return { kinds: null, tagPatterns: null };
+  return { kinds: kindsOf(match), tagPatterns: match.rulesets?.tags ? [...match.rulesets.tags.patterns] : false };
+}
+
+/**
+ * The cells of one repository that is not archived; `repo` as GET /orgs/{org}/repos lists it. `ctx`: { get, org,
+ * cfg, checkTarget, appProblem, context, truncated } (truncated: the lists this run could not read to the end).
+ */
+async function readOverviewRepository(ctx, repo) {
+  const { get, org } = ctx;
+  const cells = {};
+  const base = `/repos/${org}/${repo.name}`;
+  const target = overviewTarget(ctx.cfg, repo);
+  // No default branch in the repository object: nothing to protect and no file to read. Otherwise the requests are
+  // sent and only GitHub's own answer makes a column n/a: 404 "Branch not found" for the default branch, 404 "This
+  // repository is empty" for the workflow files. The size in the list is not used: GitHub computes it later, and a new
+  // repository with content can read 0.
+  const noBranch = typeof repo.default_branch !== 'string' || !repo.default_branch;
+  let branchMissing = noBranch;
+  const cut = (what, limit = TRUNCATED) => {
+    ctx.truncated.push(`${repo.name}: ${what} (${limit})`);
+    return `${what}: ${limit}`;
+  };
+
+  if (noBranch) {
+    cells.defaultBranch = cell('n/a', 'no default branch');
+    cells.requiredCheck = cell('n/a', 'no default branch');
+  } else {
+    // The default branch: its active rules at every level and its classic protection (404 "Branch not protected": none).
+    const branchPath = repo.default_branch.split('/').map(encodeURIComponent).join('/');
+    const rules = await getPages(get, `${base}/rules/branches/${branchPath}`);
+    const classic = await get(`${base}/branches/${branchPath}/protection`);
+    const notFound = (a) => a?.status === 404 && /branch not found/i.test(a.json?.message ?? '');
+    branchMissing = notFound(classic) || (!rules.items && notFound(rules.answer));
+    if (branchMissing) {
+      cells.defaultBranch = cell('n/a', `the default branch ${repo.default_branch} does not exist (GitHub: Branch not found; an empty repository)`);
+      cells.requiredCheck = cell('n/a', cells.defaultBranch.current);
+    } else {
+      const notProtected = classic.status === 404 && /not protected/i.test(classic.json?.message ?? '');
+      const problems = [];
+      if (!rules.items) problems.push(`rules: ${reason(rules.answer)}`);
+      else if (rules.truncated) problems.push(cut('rules of the default branch'));
+      if (classic.status !== 200 && !notProtected) problems.push(`classic protection: ${reason(classic)}`);
+      const facts = branchFacts(rules.items ?? [], classic.status === 200 ? classic.json : null);
+      const problem = problems.join('; ') || null;
+      cells.defaultBranch = defaultBranchCell(facts, target.kinds, problem);
+      cells.requiredCheck = requiredCheckCell(facts, ctx.checkTarget, { kinds: target.kinds, problem, appProblem: ctx.appProblem, context: ctx.context });
+    }
+  }
+
+  // Release tags: the active tag rulesets that apply to the repository, its own and the organization's.
+  if (target.tagPatterns === false) cells.releaseTags = releaseTagsCell([], false);
+  else {
+    const list = await getPages(get, `${base}/rulesets?includes_parents=true&targets=tag`);
+    if (!list.items) cells.releaseTags = unreadableCell(list.answer);
+    else {
+      const tagSets = list.items.filter((r) => r?.target === 'tag' && r?.enforcement === 'active' && Number.isSafeInteger(r?.id));
+      const full = [];
+      const problems = [];
+      if (list.truncated) problems.push(cut('rulesets of the repository'));
+      for (const r of tagSets.slice(0, MAX_TAG_RULESETS)) {
+        const one = await get(`${base}/rulesets/${r.id}?includes_parents=true`);
+        if (one.status === 200 && isObject(one.json)) full.push(one.json);
+        else problems.push(`${r.name}: ${reason(one)}`);
+      }
+      if (tagSets.length > MAX_TAG_RULESETS) problems.push(cut('tag rulesets', `more than ${MAX_TAG_RULESETS} active tag rulesets (${tagSets.length}), the first ${MAX_TAG_RULESETS} read`));
+      cells.releaseTags = releaseTagsCell(full, target.tagPatterns, problems.join('; ') || null);
+    }
+  }
+
+  // The default GITHUB_TOKEN permissions.
+  const wf = await get(`${base}/actions/permissions/workflow`);
+  if (wf.status === 200) {
+    const now = { default_workflow_permissions: wf.json?.default_workflow_permissions, can_approve_pull_request_reviews: wf.json?.can_approve_pull_request_reviews };
+    cells.workflowToken = cell(sameJson(now, WORKFLOW_BODY) ? 'ok' : 'differs', JSON.stringify(now));
+  } else cells.workflowToken = unreadableCell(wf);
+
+  // The Actions policy: selected actions, SHA pinning, GitHub's own allowed and no "verified" actions.
+  const perms = await get(`${base}/actions/permissions`);
+  let actionsOff = false;
+  if (perms.status !== 200) cells.actionsPolicy = unreadableCell(perms);
+  else if (perms.json?.enabled !== true) {
+    actionsOff = true;
+    cells.actionsPolicy = cell('n/a', 'Actions are off');
+  } else {
+    const now = { allowed_actions: perms.json?.allowed_actions, sha_pinning_required: perms.json?.sha_pinning_required };
+    if (now.allowed_actions !== 'selected') cells.actionsPolicy = cell('differs', JSON.stringify(now));
+    else {
+      const sel = await get(`${base}/actions/permissions/selected-actions`);
+      if (sel.status !== 200) cells.actionsPolicy = cell(now.sha_pinning_required === true ? 'unreadable' : 'differs', `${JSON.stringify(now)}; selected actions: ${reason(sel)}`);
+      else {
+        const s = { github_owned_allowed: sel.json?.github_owned_allowed, verified_allowed: sel.json?.verified_allowed };
+        const patterns = Array.isArray(sel.json?.patterns_allowed) ? sel.json.patterns_allowed.length : 0;
+        const ok = now.sha_pinning_required === true && s.github_owned_allowed === true && s.verified_allowed === false;
+        cells.actionsPolicy = cell(ok ? 'ok' : 'differs', `${JSON.stringify({ ...now, ...s })}, ${patterns} pattern(s) allowed`);
+      }
+    }
+  }
+
+  // Workflows of fork pull requests: as the stage actions sets them (a private or internal repository: no runs).
+  if (actionsOff) cells.forkPullRequests = cell('n/a', 'Actions are off');
+  else {
+    const forkTarget = repo.private ? FORK_PRIVATE_BODY : FORK_PUBLIC_BODY;
+    const fork = await get(`${base}/actions/permissions/${repo.private ? 'fork-pr-workflows-private-repos' : 'fork-pr-contributor-approval'}`);
+    if (fork.status === 200) {
+      const now = Object.fromEntries(Object.keys(forkTarget).map((k) => [k, fork.json?.[k]]));
+      cells.forkPullRequests = cell(sameJson(now, forkTarget) ? 'ok' : 'differs', JSON.stringify(now));
+    } else cells.forkPullRequests = unreadableCell(fork);
+  }
+
+  // Secret scanning and push protection: security_and_analysis of the list (only an owner, a security manager or an
+  // admin of the repository sees it).
+  const sa = repo.security_and_analysis;
+  if (!isObject(sa)) cells.secretScanning = cell('unreadable', 'not returned (seen only by an owner, a security manager or an admin of the repository)');
+  else {
+    const now = { secret_scanning: sa.secret_scanning?.status, secret_scanning_push_protection: sa.secret_scanning_push_protection?.status };
+    cells.secretScanning = cell(now.secret_scanning === 'enabled' && now.secret_scanning_push_protection === 'enabled' ? 'ok' : 'differs', JSON.stringify(now));
+  }
+
+  // The workflow files on the default branch: a caller of the baseline, and the pinning of every uses.
+  if (branchMissing) {
+    cells.baselineCaller = cell('n/a', 'no default branch to read files from');
+    cells.pinnedActions = cell('n/a', 'no default branch to read files from');
+    return cells;
+  }
+  const dir = await get(`${base}/contents/.github/workflows`);
+  if (dir.status === 404 && /repository is empty/i.test(dir.json?.message ?? '')) {
+    cells.baselineCaller = cell('n/a', 'empty repository (GitHub: This repository is empty)');
+    cells.pinnedActions = cell('n/a', 'empty repository (GitHub: This repository is empty)');
+  } else if (dir.status === 404) Object.assign(cells, workflowCells([], []));
+  else if (dir.status !== 200 || !Array.isArray(dir.json)) {
+    cells.baselineCaller = unreadableCell(dir);
+    cells.pinnedActions = unreadableCell(dir);
+  } else {
+    const names = dir.json.filter((e) => e?.type === 'file' && typeof e.name === 'string' && /\.ya?ml$/.test(e.name)).map((e) => e.name).sort();
+    const files = [];
+    const unreadable = [];
+    for (const name of names.slice(0, MAX_WORKFLOW_FILES)) {
+      const f = await get(`${base}/contents/.github/workflows/${encodeURIComponent(name)}`);
+      if (f.status === 200 && f.json?.encoding === 'base64' && typeof f.json.content === 'string') {
+        files.push({ path: name, text: Buffer.from(f.json.content.replace(/\s/g, ''), 'base64').toString('utf8') });
+      } else unreadable.push(`${name} (${reason(f)})`);
+    }
+    if (names.length > MAX_WORKFLOW_FILES) unreadable.push(cut('workflow files', `more than ${MAX_WORKFLOW_FILES} workflow files (${names.length}), the first ${MAX_WORKFLOW_FILES} read`));
+    Object.assign(cells, workflowCells(files, unreadable));
+  }
+  return cells;
+}
+
+/**
+ * The rows of the organization, in the shape of --check's table, appended to `rows` as they are read (an early stop
+ * keeps the rows read before it); `orgJson` as GET /orgs/{org} answered it.
+ */
+async function readOverviewOrganization(get, org, orgJson, rows, truncated) {
+  const row = (setting, current, target, status) => rows.push({ setting, current: String(current).replace(/[|\r\n]+/g, '/'), target, status });
+  const show = (value) => (value === undefined ? 'not returned' : JSON.stringify(value));
+  const notSet = 'not set by this script';
+  row(`org ${org}: plan`, show(orgJson.plan?.name), 'team or enterprise (rulesets and secret scanning of a private repository)', 'info');
+  const tfa = orgJson.two_factor_requirement_enabled;
+  row(`org ${org}: two-factor authentication required`, typeof tfa === 'boolean' ? show(tfa) : 'not returned (only an owner sees it)', 'true (set by hand: Organization settings > Authentication security; it removes members without 2FA)', tfa === true ? 'ok' : tfa === false ? 'differs' : 'unreadable');
+  row(`org ${org}: fine-grained tokens need approval`, 'no REST API', `on (${MANUAL_PAT} > Fine-grained tokens)`, 'manual');
+  row(`org ${org}: fine-grained tokens maximum lifetime`, 'no REST API', `set, e.g. 90 days (${MANUAL_PAT} > Fine-grained tokens)`, 'manual');
+  row(`org ${org}: classic tokens`, 'no REST API', `restricted (${MANUAL_PAT} > Tokens (classic))`, 'manual');
+
+  const wf = await get(`/orgs/${org}/actions/permissions/workflow`);
+  if (wf.status === 200) {
+    const now = { default_workflow_permissions: wf.json?.default_workflow_permissions, can_approve_pull_request_reviews: wf.json?.can_approve_pull_request_reviews };
+    row(`org ${org}: workflow token permissions`, show(now), `${JSON.stringify(WORKFLOW_BODY)} (stage org; the default of every repository)`, sameJson(now, WORKFLOW_BODY) ? 'ok' : 'differs');
+  } else row(`org ${org}: workflow token permissions`, reason(wf), JSON.stringify(WORKFLOW_BODY), 'unreadable');
+
+  const actionsTarget = `{"allowed_actions":"selected","sha_pinning_required":true}, GitHub's own allowed, no verified actions (${notSet}; it binds every repository)`;
+  const perms = await get(`/orgs/${org}/actions/permissions`);
+  if (perms.status === 200) {
+    const now = { enabled_repositories: perms.json?.enabled_repositories, allowed_actions: perms.json?.allowed_actions, sha_pinning_required: perms.json?.sha_pinning_required };
+    if (now.allowed_actions !== 'selected') row(`org ${org}: Actions policy`, show(now), actionsTarget, 'differs');
+    else {
+      const sel = await get(`/orgs/${org}/actions/permissions/selected-actions`);
+      if (sel.status === 200) {
+        const s = { github_owned_allowed: sel.json?.github_owned_allowed, verified_allowed: sel.json?.verified_allowed, patterns_allowed: sel.json?.patterns_allowed };
+        const ok = now.sha_pinning_required === true && s.github_owned_allowed === true && s.verified_allowed === false;
+        row(`org ${org}: Actions policy`, show({ ...now, ...s }), actionsTarget, ok ? 'ok' : 'differs');
+      } else row(`org ${org}: Actions policy`, `${show(now)}; selected actions: ${reason(sel)}`, actionsTarget, now.sha_pinning_required === true ? 'unreadable' : 'differs');
+    }
+  } else row(`org ${org}: Actions policy`, reason(perms), actionsTarget, 'unreadable');
+
+  for (const [path, target, what] of [
+    ['fork-pr-contributor-approval', FORK_PUBLIC_BODY, 'workflows of fork pull requests (public repositories)'],
+    ['fork-pr-workflows-private-repos', FORK_PRIVATE_BODY, 'workflows of fork pull requests (private repositories)'],
+  ]) {
+    const answer = await get(`/orgs/${org}/actions/permissions/${path}`);
+    if (answer.status === 200) {
+      const now = Object.fromEntries(Object.keys(target).map((k) => [k, answer.json?.[k]]));
+      row(`org ${org}: ${what}`, show(now), `${JSON.stringify(target)} (${notSet})`, sameJson(now, target) ? 'ok' : 'differs');
+    } else row(`org ${org}: ${what}`, reason(answer), `${JSON.stringify(target)} (${notSet})`, 'unreadable');
+  }
+
+  const rulesets = await getPages(get, `/orgs/${org}/rulesets`);
+  if (rulesets.items) {
+    const names = rulesets.items.map((r) => `${r?.name ?? 'unnamed'} (${r?.target ?? 'no target'}, ${r?.enforcement ?? 'no enforcement'})`);
+    if (rulesets.truncated) truncated.push(`the rulesets of the organization (${TRUNCATED})`);
+    row(`org ${org}: rulesets of the organization`, `${names.length ? names.join(', ') : 'none'}${rulesets.truncated ? `; ${TRUNCATED}` : ''}`, 'shown only; their active rules count in the repository columns', rulesets.truncated ? 'unreadable' : 'info');
+  } else row(`org ${org}: rulesets of the organization`, reason(rulesets.answer), 'shown only', 'unreadable');
+}
+
+/** How many repositories (read, not archived) have each status, per column. */
+export function overviewSummary(repositories) {
+  const read = repositories.filter((r) => !r.archived && r.cells);
+  return Object.fromEntries(OVERVIEW_COLUMNS.map(({ key }) => [key, Object.fromEntries(OVERVIEW_STATUSES.map((s) => [s, read.filter((r) => r.cells[key]?.status === s).length]))]));
+}
+
+/** The text of the overview: the organization block, the table, the cells that are not ok, the summary, a closing line. */
+export function overviewLines(report) {
+  const lines = [];
+  const repos = report.repositories;
+  const archived = repos.filter((r) => r.archived).length;
+  const read = repos.filter((r) => !r.archived && r.cells).length;
+  const notRead = repos.filter((r) => !r.archived && !r.cells);
+  const listed = `${repos.length}${report.listComplete ? '' : ' (the list is incomplete)'}`;
+  lines.push(`organization ${report.organization.login} (id ${report.organization.id}): ${listed} repositories, ${archived} archived (not read); required check "${report.requiredCheck}" of app ${report.requiredCheckApp ?? 'not resolved'}${report.managedFrom ? `; managed: the repositories of ${report.managedFrom}` : ''}`);
+  lines.push('this report lists weaknesses of the repositories, private ones included: do not publish it');
+  lines.push(table(report.organizationSettings));
+  lines.push('');
+  lines.push(['repository', 'visibility', 'managed', ...OVERVIEW_COLUMNS.map((c) => c.title)].join(' | '));
+  for (const r of repos) {
+    const managed = r.managed ?? '-';
+    const statuses = OVERVIEW_COLUMNS.map(({ key }) => (r.archived ? 'n/a' : r.cells ? r.cells[key].status : 'not read'));
+    lines.push([r.name, `${r.visibility}${r.archived ? ', archived' : ''}`, managed, ...statuses].join(' | '));
+  }
+  lines.push('');
+  lines.push('cells that are not ok, and ok cells with a note (repository | column | status | current):');
+  for (const r of repos.filter((x) => !x.archived && x.cells)) {
+    for (const { key, title } of OVERVIEW_COLUMNS) if (r.cells[key].status !== 'ok' || r.cells[key].note) lines.push(`${r.name} | ${title} | ${r.cells[key].status} | ${r.cells[key].current}`);
+  }
+  for (const r of notRead) lines.push(`${r.name} | all | not read | ${r.notRead}`);
+  lines.push('');
+  lines.push(`summary (${read} repositories read):`);
+  for (const { key, title } of OVERVIEW_COLUMNS) {
+    const counts = report.summary[key];
+    lines.push(`${title}: ${counts.ok} of ${read} ok; ${OVERVIEW_STATUSES.filter((s) => s !== 'ok').map((s) => `${s} ${counts[s]}`).join(', ')}`);
+  }
+  lines.push(report.complete
+    ? `OVERVIEW COMPLETE: ${read} repositories read, nothing changed; it shows the state and enforces nothing (exit 0)`
+    : `OVERVIEW INCOMPLETE: ${report.stopped}; ${read} of ${repos.length - archived} listed repositories read${report.listComplete ? '' : ', the list of repositories is incomplete'}, nothing changed`);
+  return lines;
+}
+
+/** --overview <organization>: reads, prints, optionally writes the JSON; exit 0 when complete, 1 when it stopped. */
+async function overview(args) {
+  const org = args.organization;
+  let cfg = null;
+  if (args.config !== null) {
+    cfg = loadConfig(args.config);
+    if (!sameText(cfg.organization.login, org)) fail(`${args.config} is the configuration of ${cfg.organization.login}, not of ${org}; refused`);
+  }
+  const context = args.requiredCheck ?? cfg?.requiredCheck.context ?? DEFAULT_REQUIRED_CHECK;
+  const appSlug = cfg?.requiredCheck.appSlug ?? DEFAULT_CHECK_APP;
+  const api = apiClient(endpoint());
+  const token = await personToken();
+  const { get, limit } = overviewReader(api, token);
+
+  const me = await get('/user');
+  if (me.status !== 200 || typeof me.json?.login !== 'string' || !NAME.test(me.json.login)) throw new Stop(`the signed-in account: ${reason(me)}`);
+  const scopesHeader = me.headers['x-oauth-scopes'];
+  const scopes = typeof scopesHeader === 'string' ? scopesHeader.split(',').map((s) => s.trim()).filter(Boolean) : null;
+  say(`signed in to GitHub as ${me.json.login}; scopes of the token: ${scopes ? scopes.join(', ') || 'none' : 'not stated'}; the overview only reads`);
+  const missing = scopes ? ['repo', 'admin:org'].filter((s) => !scopes.includes(s)) : [];
+  if (missing.length) say(`the token lacks ${missing.join(', ')}: the cells that need it are unreadable (README, Organization overview)`);
+  const membership = await get(`/user/memberships/orgs/${org}`);
+  if (membership.status !== 200 || membership.json?.role !== 'admin' || membership.json?.state !== 'active') {
+    say(`${me.json.login} is not an active owner of ${org} (${membership.status === 200 ? `${membership.json?.role ?? 'no role'}, ${membership.json?.state ?? 'no state'}` : reason(membership)}): many cells will be unreadable`);
+  }
+  const orgAnswer = await get(`/orgs/${org}`);
+  if (orgAnswer.status !== 200 || !Number.isSafeInteger(orgAnswer.json?.id) || !sameText(orgAnswer.json?.login, org)) throw new Stop(`the organization ${org}: ${orgAnswer.status === 200 ? 'another login or no id' : reason(orgAnswer)}`);
+  if (cfg && orgAnswer.json.id !== cfg.organization.id) throw new Stop(`the organization ${org} answers id ${orgAnswer.json.id}, not ${cfg.organization.id} of ${args.config}; refused`);
+
+  const report = {
+    tool: 'github-hardening --overview',
+    readAt: new Date().toISOString(),
+    organization: { login: org, id: orgAnswer.json.id },
+    requiredCheck: context,
+    requiredCheckApp: null,
+    baselineRepository: BASELINE_REPOSITORY,
+    managedFrom: cfg ? args.config : null,
+    complete: false,
+    stopped: null,
+    listComplete: false,
+    truncated: [],
+    columns: OVERVIEW_COLUMNS.map((c) => ({ ...c })),
+    organizationSettings: [],
+    repositories: [],
+    summary: null,
+  };
+  const ctx = { get, org, cfg, context, checkTarget: null, appProblem: null, truncated: report.truncated };
+  try {
+    // The App of the required check, as --check resolves it: only its check runs satisfy the check.
+    const app = await get(`/apps/${appSlug}`);
+    if (app.status === 200 && Number.isSafeInteger(app.json?.id) && app.json?.slug === appSlug) {
+      report.requiredCheckApp = `${appSlug} (${app.json.id})`;
+      ctx.checkTarget = requiredCheckTarget(context, app.json.id);
+    } else ctx.appProblem = `${appSlug}: ${app.status === 200 ? 'no id or another slug' : reason(app)}`;
+
+    await readOverviewOrganization(get, org, orgAnswer.json, report.organizationSettings, report.truncated);
+    const addRepos = (items) => {
+      const seen = new Set();
+      const repos = items.filter((r) => typeof r?.name === 'string' && !seen.has(r.name) && seen.add(r.name)).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      for (const r of repos) {
+        const match = cfg?.repositories.find((c) => c.name === r.name);
+        report.repositories.push({
+          name: r.name,
+          visibility: typeof r.visibility === 'string' ? r.visibility : r.private ? 'private' : 'public',
+          archived: r.archived === true,
+          managed: cfg ? (match ? (match.id === r.id ? 'yes' : 'id differs') : 'no') : null,
+          cells: null,
+          notRead: r.archived === true ? 'archived' : 'not read yet',
+        });
+      }
+      return repos;
+    };
+    let list;
+    try {
+      list = await getPages(get, `/orgs/${org}/repos?type=all&sort=full_name`);
+    } catch (error) {
+      // Stopped inside the list: the repositories listed so far are rows "not read", and the list is incomplete.
+      if (error instanceof Stop && Array.isArray(error.partial)) {
+        addRepos(error.partial);
+        throw new (error instanceof RateLimited ? RateLimited : Stop)(`${error.message}; the list of repositories stopped after ${error.partial.length}`);
+      }
+      throw error;
+    }
+    if (!list.items) {
+      // A page after the first failed: the repositories of the pages before it are rows "not read".
+      addRepos(list.partial ?? []);
+      throw new Stop(`the repositories of ${org}: ${reason(list.answer)}; the list of repositories stopped after ${(list.partial ?? []).length}`);
+    }
+    if (list.truncated) report.truncated.push(`the list of repositories (${TRUNCATED}; ${list.items.length} read)`);
+    else report.listComplete = true;
+    const repos = addRepos(list.items);
+    let done = 0;
+    for (const [i, r] of repos.entries()) {
+      const entry = report.repositories[i];
+      if (entry.archived) continue;
+      entry.cells = NAME.test(r.name)
+        ? await readOverviewRepository(ctx, r)
+        : Object.fromEntries(OVERVIEW_COLUMNS.map(({ key }) => [key, cell('unreadable', 'a repository name this script does not read')]));
+      entry.notRead = null;
+      done += 1;
+      if (done % 25 === 0) say(`read ${done} repositories (${limit.requests} requests; rate limit remaining ${limit.remaining ?? 'not stated'})`);
+    }
+    // A list that was longer than the overview reads is an early stop too: not every setting was seen.
+    if (report.truncated.length) report.stopped = `lists longer than the overview reads: ${report.truncated.join('; ')}`;
+    else report.complete = true;
+  } catch (error) {
+    if (!(error instanceof Stop)) throw error;
+    report.stopped = error.message;
+    for (const r of report.repositories) if (!r.archived && !r.cells) r.notRead = `not read: the overview stopped (${error instanceof RateLimited ? 'rate limit' : 'error'})`;
+  }
+  report.summary = overviewSummary(report.repositories);
+  for (const line of overviewLines(report)) out(line);
+  if (args.json) {
+    try {
+      // Owner-only: the report lists weaknesses of private repositories.
+      writeFileSync(args.json, `${scrub(JSON.stringify(report, null, 2))}\n`, { mode: 0o600 });
+      chmodSync(args.json, 0o600);
+      say(`wrote ${args.json} (mode 0600; do not publish it)`);
+    } catch (error) {
+      fail(`cannot write ${args.json}: ${error.message}`);
+    }
+  }
+  if (!report.complete) say(`stopped: ${report.stopped}`);
+  process.exitCode = report.complete ? 0 : 1;
 }
 
 // --- output --------------------------------------------------------------------------------------------------------
@@ -1174,6 +1864,7 @@ export function parseArgs(argv) {
       config = argv[(i += 1)];
     } else args.push(argv[i]);
   }
+  if (args.includes('--overview')) return parseOverviewArgs(args, config);
   if (config === null) return { error: `${USAGE}\n--config names the configuration file; there is no default` };
   if (args.length === 1 && args[0] === '--check') return { mode: 'check', yes: false, stages: new Set(), config };
   if (args.length === 2 && args[0] === '--check-workflows' && args[1] && !args[1].startsWith('--')) return { mode: 'workflows', yes: false, stages: new Set(), config, workflows: args[1] };
@@ -1189,10 +1880,32 @@ export function parseArgs(argv) {
   return { mode: 'apply', yes, stages, config };
 }
 
+/**
+ * The arguments of --overview <organization>: each of --json <file> and --required-check <context> at most once;
+ * --config (optional, parsed by parseArgs()) marks the repositories it names as managed.
+ */
+function parseOverviewArgs(args, config) {
+  const flags = { '--overview': 'organization', '--json': 'json', '--required-check': 'requiredCheck' };
+  const found = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const key = flags[args[i]];
+    const value = args[i + 1];
+    if (!key || key in found || typeof value !== 'string' || !value || value.startsWith('--')) return { error: USAGE };
+    found[key] = value;
+  }
+  if (!ORG_LOGIN.test(found.organization)) return { error: `${USAGE}\n--overview takes the login of an organization` };
+  if (found.requiredCheck !== undefined && !CHECK_NAME.test(found.requiredCheck)) return { error: `${USAGE}\n--required-check takes a check name` };
+  return { mode: 'overview', organization: found.organization, config, json: found.json ?? null, requiredCheck: found.requiredCheck ?? null };
+}
+
 async function main() {
   process.exitCode = 1;
   const args = parseArgs(process.argv.slice(2));
   if (args.error) fail(args.error, 2);
+  if (args.mode === 'overview') {
+    await overview(args);
+    return;
+  }
   const cfg = loadConfig(args.config);
 
   if (args.mode === 'workflows') {

@@ -10,7 +10,7 @@
 // owner's run of 25 Dec 2026 (the fork approval and the update rule of a tag ruleset).
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1076,4 +1076,533 @@ test('--check-workflows reads flow mappings and local actions, and fails closed 
     'flow.yml | (unreadable) | a uses that this check cannot read',
     'flow.yml | (unreadable) | a uses that this check cannot read',
   ]);
+});
+
+// --- the organization overview (read only) -------------------------------------------------------------------------
+//
+// A second fake GitHub on 127.0.0.1 with six repositories of the organization, listed two per page: one with the
+// whole target (a ruleset), one with classic branch protection and an unpinned action, one with nothing, one that
+// answers 403 to everything, one with Actions off, one archived. It answers every non-GET with 200, so that only the
+// recorded methods show a write; the overview must send none.
+
+const OV_SHA = 'd'.repeat(40);
+const OV_BASELINE = 'expertni-sluzby/security-baseline/.github/workflows/baseline.yml@v1';
+const OV = { full: 'alpha-full', classic: 'bravo-classic', bare: 'charlie-bare', locked: 'delta-locked', off: 'echo-off', old: 'foxtrot-old' };
+
+function overviewRepo(name, id, values = {}) {
+  return {
+    id,
+    name,
+    private: false,
+    visibility: 'public',
+    archived: false,
+    default_branch: 'main',
+    size: 100,
+    security_and_analysis: { secret_scanning: { status: 'disabled' }, secret_scanning_push_protection: { status: 'disabled' } },
+    rules: [],
+    classic: null,
+    rulesets: [],
+    workflow: { default_workflow_permissions: 'write', can_approve_pull_request_reviews: true },
+    permissions: { enabled: true, allowed_actions: 'all', sha_pinning_required: false },
+    selected: null,
+    forkPublic: { approval_policy: 'first_time_contributors' },
+    forkPrivate: { run_workflows_from_fork_pull_requests: true, send_write_tokens_to_workflows: false, send_secrets_and_variables: false, require_approval_for_fork_pr_workflows: true },
+    workflows: null,
+    ...values,
+  };
+}
+
+function overviewWorld() {
+  const enabled = { secret_scanning: { status: 'enabled' }, secret_scanning_push_protection: { status: 'enabled' } };
+  const repos = [
+    overviewRepo(OV.off, 3005, { private: true, visibility: 'internal', permissions: { enabled: false }, workflow: { ...WORKFLOW_BODY }, security_and_analysis: enabled, workflows: new Map() }),
+    overviewRepo(OV.full, 3001, {
+      security_and_analysis: enabled,
+      rules: [
+        { type: 'pull_request', parameters: { required_approving_review_count: 1 }, ruleset_source_type: 'Repository', ruleset_id: 10 },
+        { type: 'non_fast_forward' }, { type: 'deletion' },
+        { type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'baseline / gate', integration_id: ACTIONS_APP_ID }] } },
+      ],
+      rulesets: [
+        { id: 10, name: 'protection', target: 'branch', enforcement: 'active', rules: [] },
+        { id: 11, name: 'release-tags', target: 'tag', enforcement: 'active', bypass_actors: [], conditions: { ref_name: { include: ['refs/tags/v*'], exclude: [] } }, rules: [{ type: 'deletion' }, { type: 'non_fast_forward' }, { type: 'update' }] },
+        { id: 12, name: 'old-tags', target: 'tag', enforcement: 'evaluate', rules: [] },
+      ],
+      workflow: { ...WORKFLOW_BODY },
+      permissions: { ...ACTIONS_BODY },
+      selected: { github_owned_allowed: true, verified_allowed: false, patterns_allowed: [OV_BASELINE] },
+      forkPublic: { ...FORK_PUBLIC_BODY },
+      workflows: new Map([['security.yml', `jobs:\n  baseline:\n    uses: ${OV_BASELINE}\n  build:\n    steps:\n      - uses: step-security/harden-runner@${OV_SHA}\n      - uses: actions/checkout@${OV_SHA}\n`]]),
+    }),
+    overviewRepo(OV.classic, 3002, {
+      private: true,
+      visibility: 'private',
+      classic: { required_status_checks: { strict: false, contexts: ['baseline / gate'], checks: [{ context: 'baseline / gate', app_id: ACTIONS_APP_ID }] }, required_pull_request_reviews: { required_approving_review_count: 2 }, enforce_admins: { enabled: false }, allow_force_pushes: { enabled: false }, allow_deletions: { enabled: false } },
+      workflows: new Map([
+        ['security.yml', `jobs:\n  baseline:\n    uses: ${OV_BASELINE}\n  x:\n    steps:\n      - uses: actions/checkout@v4\n      - uses: ./.github/actions/local\n`],
+        ['build.yaml', 'jobs:\n  y:\n    steps:\n      - uses: docker://alpine:3\n'],
+        ['README.md', 'not a workflow'],
+      ]),
+    }),
+    overviewRepo(OV.bare, 3003),
+    overviewRepo(OV.locked, 3004, { private: true, visibility: 'private', security_and_analysis: null }),
+    overviewRepo(OV.old, 3006, { archived: true }),
+  ];
+  return {
+    scopes: 'admin:org, repo',
+    org: { login: ORG, id: CFG.organization.id, plan: { name: 'team' }, two_factor_requirement_enabled: false },
+    membership: { state: 'active', role: 'admin', organization: { login: ORG, id: CFG.organization.id } },
+    orgWorkflow: { default_workflow_permissions: 'write', can_approve_pull_request_reviews: true },
+    orgPermissions: { enabled_repositories: 'all', allowed_actions: 'all', sha_pinning_required: false },
+    orgForkPublic: { approval_policy: 'first_time_contributors' },
+    orgForkPrivate: { run_workflows_from_fork_pull_requests: false, send_write_tokens_to_workflows: false, send_secrets_and_variables: false, require_approval_for_fork_pr_workflows: false },
+    orgRulesets: [],
+    repos,
+  };
+}
+
+function overviewGitHub() {
+  const state = { requests: [], w: null, failPrefix: [], remaining: null, limitAt: null, pageSize: 2, endless: new Set(), failPage: null };
+  const server = createServer((req, res) => {
+    req.on('data', () => {});
+    req.on('end', () => {
+      const url = new URL(req.url, 'http://127.0.0.1');
+      const path = url.pathname;
+      state.requests.push({ method: req.method, path, query: Object.fromEntries(url.searchParams) });
+      const headers = { 'Content-Type': 'application/json' };
+      if (state.remaining !== null) {
+        state.remaining = Math.max(0, state.remaining - 1);
+        Object.assign(headers, { 'X-RateLimit-Remaining': String(state.remaining), 'X-RateLimit-Reset': '1798200000' });
+      }
+      const send = (status, body, extra = {}) => {
+        res.writeHead(status, { ...headers, ...extra });
+        res.end(body === undefined ? '' : JSON.stringify(body));
+      };
+      const error = (status, message, extra) => send(status, { message, documentation_url: 'https://docs.github.com/rest' }, extra);
+      if (state.limitAt === `${req.method} ${path}`) return error(403, `API rate limit exceeded (${req.headers.authorization})`, { 'X-RateLimit-Remaining': '0' });
+      if (req.headers.authorization !== `Bearer ${personToken}`) return error(401, `Bad credentials (${req.headers.authorization})`);
+      if (req.method !== 'GET') return send(200, {});
+      if (state.failPrefix.some((p) => path.startsWith(p))) return error(403, `Resource not accessible (${req.headers.authorization})`);
+      const w = state.w;
+      const o = `/orgs/${ORG}`;
+      if (path === '/user') return send(200, { login: LOGIN, id: 4242 }, { 'X-OAuth-Scopes': w.scopes });
+      if (path === `/user/memberships/orgs/${ORG}`) return send(200, w.membership);
+      if (path === o) return send(200, w.org);
+      if (path === `${o}/actions/permissions/workflow`) return send(200, w.orgWorkflow);
+      if (path === `${o}/actions/permissions`) return send(200, w.orgPermissions);
+      if (path === `${o}/actions/permissions/fork-pr-contributor-approval`) return send(200, w.orgForkPublic);
+      if (path === `${o}/actions/permissions/fork-pr-workflows-private-repos`) return send(200, w.orgForkPrivate);
+      if (path === `${o}/rulesets`) return send(200, w.orgRulesets);
+      if (path === '/apps/github-actions') return send(200, { id: ACTIONS_APP_ID, slug: 'github-actions', name: 'GitHub Actions' });
+      if (path === `${o}/repos`) {
+        if (state.failPage && url.searchParams.get('page') === state.failPage) return error(502, 'Server Error');
+        // Pages of pageSize, with a Link header as GitHub sends it; per_page is not honoured, so the script must follow the header.
+        const page = Number(url.searchParams.get('page') ?? '1');
+        // An endless list (state.endless) answers the first page again and again, always with a next page.
+        const endless = state.endless.has(path);
+        const items = endless ? w.repos.slice(0, state.pageSize) : w.repos.slice((page - 1) * state.pageSize, page * state.pageSize);
+        const more = endless || page * state.pageSize < w.repos.length;
+        const listed = items.map((r) => ({ id: r.id, name: r.name, full_name: `${ORG}/${r.name}`, private: r.private, visibility: r.visibility, archived: r.archived, default_branch: r.default_branch, size: r.size, security_and_analysis: r.security_and_analysis }));
+        return send(200, listed, more ? { Link: `<https://api.github.com/organizations/1/repos?page=${page + 1}>; rel="next"` } : {});
+      }
+      const m = /^\/repos\/([^/]+)\/([^/]+)\/(.*)$/.exec(path);
+      const r = m && m[1] === ORG ? w.repos.find((x) => x.name === m[2]) : null;
+      if (r) {
+        const rest = m[3];
+        // An empty repository, as GitHub answers it: no branch, no content.
+        if (r.empty && rest === 'branches/main/protection') return error(404, 'Branch not found');
+        if (r.empty && rest.startsWith('contents/')) return error(404, 'This repository is empty.');
+        if (rest === 'rules/branches/main') return send(200, r.rules, state.endless.has(path) ? { Link: '<https://api.github.com/x?page=2>; rel="next"' } : {});
+        if (rest === 'branches/main/protection') return r.classic ? send(200, r.classic) : error(404, 'Branch not protected');
+        if (rest === 'rulesets') {
+          const targets = url.searchParams.get('targets');
+          return send(200, r.rulesets.filter((x) => !targets || targets.split(',').includes(x.target)).map((x) => ({ id: x.id, name: x.name, target: x.target, enforcement: x.enforcement })));
+        }
+        const rs = /^rulesets\/(\d+)$/.exec(rest);
+        if (rs) return send(200, r.rulesets.find((x) => x.id === Number(rs[1])));
+        if (rest === 'actions/permissions/workflow') return send(200, r.workflow);
+        if (rest === 'actions/permissions') return send(200, r.permissions);
+        if (rest === 'actions/permissions/selected-actions') return r.selected ? send(200, r.selected) : error(409, 'allowed_actions is not selected');
+        if (rest === 'actions/permissions/fork-pr-contributor-approval') return send(200, r.forkPublic);
+        if (rest === 'actions/permissions/fork-pr-workflows-private-repos') return send(200, r.forkPrivate);
+        if (rest === 'contents/.github/workflows') {
+          if (!r.workflows) return error(404, 'Not Found');
+          return send(200, [...r.workflows.keys()].map((name) => ({ type: 'file', name, path: `.github/workflows/${name}` })));
+        }
+        const file = /^contents\/\.github\/workflows\/([^/]+)$/.exec(rest);
+        if (file && r.workflows?.has(decodeURIComponent(file[1]))) {
+          return send(200, { type: 'file', encoding: 'base64', content: Buffer.from(r.workflows.get(decodeURIComponent(file[1]))).toString('base64') });
+        }
+      }
+      return error(404, `no route ${req.method} ${path} (${req.headers.authorization})`);
+    });
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ server, state, port: server.address().port })));
+}
+
+let ov;
+before(async () => { ov = await overviewGitHub(); });
+after(() => ov.server.close());
+beforeEach(() => {
+  Object.assign(ov.state, { requests: [], w: overviewWorld(), failPrefix: [`/repos/${ORG}/${OV.locked}/`], remaining: null, limitAt: null, endless: new Set(), failPage: null });
+});
+
+/** Runs --overview against the overview's fake GitHub. */
+function overviewRun(args = [], { config = null } = {}) {
+  return script(['--overview', ORG, ...args], { config, env: { GITHUB_HARDENING_TEST_BASE_URL: `http://127.0.0.1:${ov.port}` } });
+}
+const statusesOf = (stdout, name) => {
+  const line = stdout.split('\n').find((l) => l.startsWith(`${name} | `) && l.split(' | ').length === 12);
+  return line?.split(' | ').slice(3);
+};
+const detail = (stdout, name, column) => stdout.split('\n').find((l) => l.startsWith(`${name} | ${column} | `));
+
+test('--overview: every page of repositories, archived ones listed and not read, the table, the details, the summary; exit 0 with differences', async () => {
+  const run = await overviewRun();
+  assert.equal(run.code, 0, run.stderr + run.stdout);
+  assertClean(run);
+  assert.deepEqual(ghCalls(), [GH_ARGS]);
+  // Pagination: three pages of two, the next one asked for while the Link header names rel="next".
+  assert.deepEqual(ov.state.requests.filter((r) => r.path === `/orgs/${ORG}/repos`).map((r) => r.query.page), ['1', '2', '3']);
+  assert.ok(ov.state.requests.filter((r) => r.path === `/orgs/${ORG}/repos`).every((r) => r.query.type === 'all' && r.query.per_page === '100'));
+  // The archived repository is a row of n/a and gets no request.
+  assert.ok(!ov.state.requests.some((r) => r.path.includes(OV.old)));
+  assert.deepEqual(statusesOf(run.stdout, OV.old), Array(9).fill('n/a'));
+  assert.match(run.stdout, new RegExp(`^${OV.old} \\| public, archived \\| - \\|`, 'm'));
+  // Columns: default branch, required check, release tags, workflow token, Actions policy, fork PRs, secret scanning, baseline caller, pinned actions.
+  assert.deepEqual(statusesOf(run.stdout, OV.full), Array(9).fill('ok'));
+  assert.deepEqual(statusesOf(run.stdout, OV.classic), ['ok', 'ok', 'differs', 'differs', 'differs', 'differs', 'differs', 'ok', 'differs']);
+  assert.deepEqual(statusesOf(run.stdout, OV.bare), ['differs', 'differs', 'differs', 'differs', 'differs', 'differs', 'differs', 'differs', 'n/a']);
+  assert.deepEqual(statusesOf(run.stdout, OV.locked), Array(9).fill('unreadable'));
+  assert.deepEqual(statusesOf(run.stdout, OV.off), ['differs', 'differs', 'differs', 'ok', 'n/a', 'n/a', 'ok', 'differs', 'n/a']);
+  assert.match(run.stdout, new RegExp(`^${OV.off} \\| internal \\| - \\|`, 'm'));
+  // The rows are sorted by name, whatever the order of the list.
+  const names = run.stdout.split('\n').filter((l) => l.split(' | ').length === 12 && !l.startsWith('repository |')).map((l) => l.split(' | ')[0]);
+  assert.deepEqual(names, Object.values(OV));
+  // Details: the classic protection, the unpinned action and docker image of a baseline caller, the 403 of one repository.
+  assert.equal(detail(run.stdout, OV.full, 'default branch'), undefined, 'an ok cell has no detail line');
+  // An ok cell with a note (a reusable workflow not judged for pinning) has one.
+  assert.match(detail(run.stdout, OV.full, 'pinned actions'), /\| ok \| 3 uses, every action pinned; 1 reusable workflow\(s\) not judged for pinning: expertni-sluzby\/security-baseline\/\.github\/workflows\/baseline\.yml@v1$/);
+  assert.match(detail(run.stdout, OV.classic, 'pinned actions'), /\| differs \| 2 not pinned: build\.yaml: docker:\/\/alpine:3, security\.yml: actions\/checkout@v4; 1 reusable workflow\(s\) not judged for pinning: expertni-sluzby\/security-baseline\/\.github\/workflows\/baseline\.yml@v1; 1 local action\(s\) not followed$/);
+  assert.match(run.stdout, /^this report lists weaknesses of the repositories, private ones included: do not publish it$/m);
+  assert.match(run.stdout, /required check "baseline \/ gate" of app github-actions \(15368\)/);
+  assert.match(detail(run.stdout, OV.classic, 'release tags'), /\| differs \| no active tag ruleset$/);
+  assert.match(detail(run.stdout, OV.bare, 'default branch'), /\| differs \| no protection found; missing: pull request required, at least 1 approval, force push blocked, deletion blocked$/);
+  assert.match(detail(run.stdout, OV.bare, 'baseline caller'), /\| differs \| no workflow file$/);
+  assert.match(detail(run.stdout, OV.locked, 'workflow token'), /\| unreadable \| HTTP 403: Resource not accessible \(\[hidden\]\)$/);
+  assert.match(detail(run.stdout, OV.locked, 'secret scanning'), /\| unreadable \| not returned/);
+  // The organization block: the rows of --check and the ones only the overview reads.
+  assert.match(rowOf(run.stdout, `org ${ORG}: two-factor authentication required`), /\| false \|.*\| differs$/);
+  assert.match(rowOf(run.stdout, `org ${ORG}: workflow token permissions`), /\| differs$/);
+  assert.match(rowOf(run.stdout, `org ${ORG}: Actions policy`), /"allowed_actions":"all".*\| differs$/);
+  assert.match(rowOf(run.stdout, `org ${ORG}: workflows of fork pull requests (public repositories)`), /\| differs$/);
+  assert.match(rowOf(run.stdout, `org ${ORG}: workflows of fork pull requests (private repositories)`), /\| ok$/);
+  assert.match(rowOf(run.stdout, `org ${ORG}: classic tokens`), /no REST API .*\| manual$/);
+  assert.match(rowOf(run.stdout, `org ${ORG}: rulesets of the organization`), /\| none \|.*\| info$/);
+  // The closing summary per column, over the five repositories read.
+  assert.match(run.stdout, /^summary \(5 repositories read\):$/m);
+  assert.match(run.stdout, /^default branch: 2 of 5 ok; differs 2, manual 0, unreadable 1, n\/a 0$/m);
+  assert.match(run.stdout, /^baseline caller: 2 of 5 ok; differs 2, manual 0, unreadable 1, n\/a 0$/m);
+  assert.match(run.stdout, /^pinned actions: 1 of 5 ok; differs 1, manual 0, unreadable 1, n\/a 2$/m);
+  assert.match(run.stdout, /^OVERVIEW COMPLETE: 5 repositories read, nothing changed; it shows the state and enforces nothing \(exit 0\)$/m);
+});
+
+test('--overview sends only GET: no write of any kind, also with a configuration', async () => {
+  for (const config of [null, configFile('ov-managed.json', (c) => { c.repositories[0].name = OV.full; c.repositories[0].id = 3001; }).file]) {
+    ov.state.requests = [];
+    const run = await overviewRun([], { config });
+    assert.equal(run.code, 0, run.stderr);
+    assert.ok(ov.state.requests.length > 30);
+    assert.deepEqual(ov.state.requests.filter((r) => r.method !== 'GET'), [], 'the overview sent a request that is not a GET');
+  }
+  // Nothing of the write path is reachable: the main fake got no request either.
+  assert.deepEqual(api.state.requests, []);
+});
+
+test('--overview --json writes the same data as JSON, without the token', async () => {
+  const file = join(dir, 'overview.json');
+  rmSync(file, { force: true });
+  const run = await overviewRun(['--json', file]);
+  assert.equal(run.code, 0, run.stderr);
+  const text = readFileSync(file, 'utf8');
+  // Owner-only: the report lists weaknesses of private repositories.
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.ok(!text.includes(personToken));
+  assert.doesNotMatch(text, /Bearer /);
+  const json = JSON.parse(text);
+  assert.equal(json.complete, true);
+  assert.equal(json.stopped, null);
+  assert.deepEqual(json.organization, { login: ORG, id: CFG.organization.id });
+  assert.equal(json.requiredCheck, 'baseline / gate');
+  assert.deepEqual(json.columns.map((c) => c.key), ['defaultBranch', 'requiredCheck', 'releaseTags', 'workflowToken', 'actionsPolicy', 'forkPullRequests', 'secretScanning', 'baselineCaller', 'pinnedActions']);
+  assert.deepEqual(json.repositories.map((r) => r.name), Object.values(OV));
+  const full = json.repositories.find((r) => r.name === OV.full);
+  assert.equal(full.managed, null);
+  assert.ok(Object.values(full.cells).every((c) => c.status === 'ok'));
+  assert.match(full.cells.defaultBranch.current, /pull request required, 1 approval\(s\), force push blocked, deletion blocked \(ruleset\)/);
+  assert.match(full.cells.releaseTags.current, /^release-tags on refs\/tags\/v\*$/);
+  assert.match(full.cells.baselineCaller.current, /security\.yml: expertni-sluzby\/security-baseline\/\.github\/workflows\/baseline\.yml@v1/);
+  assert.match(json.repositories.find((r) => r.name === OV.classic).cells.defaultBranch.current, /2 approval\(s\).*\(classic protection\)/);
+  const old = json.repositories.find((r) => r.name === OV.old);
+  assert.equal(old.archived, true);
+  assert.equal(old.cells, null);
+  assert.deepEqual(json.summary.defaultBranch, { ok: 2, differs: 2, manual: 0, unreadable: 1, 'n/a': 0 });
+  assert.equal(json.organizationSettings.find((r) => r.setting.endsWith('two-factor authentication required')).status, 'differs');
+  // The text table says the same as the JSON.
+  for (const r of json.repositories.filter((x) => x.cells)) assert.deepEqual(statusesOf(run.stdout, r.name), Object.values(r.cells).map((c) => c.status), r.name);
+});
+
+test('--overview with --config marks the managed repositories; another organization or id is refused; --required-check names the check', async () => {
+  const { file } = configFile('ov-config.json', (c) => {
+    c.repositories[0].name = OV.full;
+    c.repositories[0].id = 3001;
+    c.repositories[1].name = OV.classic;
+    c.repositories[1].id = 9999;
+  });
+  const run = await overviewRun([], { config: file });
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(run.stdout, new RegExp(`^${OV.full} \\| public \\| yes \\|`, 'm'));
+  assert.match(run.stdout, new RegExp(`^${OV.classic} \\| private \\| id differs \\|`, 'm'));
+  assert.match(run.stdout, new RegExp(`^${OV.bare} \\| public \\| no \\|`, 'm'));
+  assert.match(run.stdout, /managed: the repositories of /);
+
+  const other = configFile('ov-other.json', (c) => { c.organization.login = 'another-org'; }).file;
+  const refused = await overviewRun([], { config: other });
+  assert.equal(refused.code, 1);
+  assert.match(refused.stderr, /configuration of another-org, not of /);
+  const wrongId = configFile('ov-id.json', (c) => { c.organization.id = 7; }).file;
+  const refusedId = await overviewRun([], { config: wrongId });
+  assert.equal(refusedId.code, 1);
+  assert.match(refusedId.stderr, /answers id 1001, not 7/);
+
+  const check = await overviewRun(['--required-check', 'ci / test']);
+  assert.equal(check.code, 0, check.stderr);
+  assert.equal(statusesOf(check.stdout, OV.full)[1], 'differs');
+  assert.match(detail(check.stdout, OV.full, 'required check'), /\| differs \| required: baseline \/ gate \(app 15368\)$/);
+  assert.match(check.stdout, /required check "ci \/ test"/);
+});
+
+test('--overview stops politely at the rate limit: partial output, no retry, exit 1', async () => {
+  // 9 requests before the list (the App included), 3 pages, 10 for the first repository: then fewer than 50 are left.
+  ov.state.remaining = 71;
+  const file = join(dir, 'overview-partial.json');
+  const run = await overviewRun(['--json', file]);
+  assert.equal(run.code, 1, run.stdout);
+  assertClean(run);
+  assert.deepEqual(statusesOf(run.stdout, OV.full), Array(9).fill('ok'));
+  assert.deepEqual(statusesOf(run.stdout, OV.classic), Array(9).fill('not read'));
+  assert.match(run.stdout, /^OVERVIEW INCOMPLETE: only 49 requests are left of the token's rate limit \(the overview keeps 50\); stopped without retrying; run it again after 2026-.*; 1 of 5 listed repositories read, nothing changed$/m);
+  assert.match(run.stdout, new RegExp(`^${OV.classic} \\| all \\| not read \\| not read: the overview stopped \\(rate limit\\)$`, 'm'));
+  assert.equal(ov.state.requests.length, 22);
+  const json = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(json.complete, false);
+  assert.match(json.stopped, /rate limit/);
+
+  // A 403 with x-ratelimit-remaining 0 (the primary limit) stops at once; the request is not repeated.
+  ov.state.requests = [];
+  ov.state.remaining = null;
+  ov.state.limitAt = `GET /repos/${ORG}/${OV.classic}/rules/branches/main`;
+  const limited = await overviewRun();
+  assert.equal(limited.code, 1);
+  assertClean(limited);
+  assert.match(limited.stderr, /stopped: GET \/repos\/.*\/rules\/branches\/main: HTTP 403: API rate limit exceeded \(\[hidden\]\): GitHub's rate limit; stopped without retrying/);
+  assert.equal(ov.state.requests.filter((r) => r.path === `/repos/${ORG}/${OV.classic}/rules/branches/main`).length, 1);
+  assert.equal(ov.state.requests.at(-1).path, `/repos/${ORG}/${OV.classic}/rules/branches/main`);
+  assert.deepEqual(statusesOf(limited.stdout, OV.full), Array(9).fill('ok'));
+});
+
+test('parseArgs: --overview takes an organization, optional --config, --json and --required-check, nothing else', () => {
+  assert.deepEqual(parseArgs(['--overview', 'acme']), { mode: 'overview', organization: 'acme', config: null, json: null, requiredCheck: null });
+  assert.deepEqual(parseArgs(['--config', 'c.json', '--overview', 'acme', '--json', 'o.json', '--required-check', 'baseline / gate']), { mode: 'overview', organization: 'acme', config: 'c.json', json: 'o.json', requiredCheck: 'baseline / gate' });
+  for (const bad of [['--overview'], ['--overview', 'acme', '--yes'], ['--overview', '-acme'], ['--overview', 'acme', '--overview', 'b'], ['--overview', 'acme', '--check'], ['--overview', 'acme', '--json'], ['--overview', 'acme', '--only', 'org'], ['--overview', 'acme', '--required-check', 'a|b'], ['--overview', 'acme/repo']]) {
+    assert.ok(parseArgs(bad).error, JSON.stringify(bad));
+  }
+});
+
+test('the overview cells: branch facts by target, the required check from its App, tag rulesets, workflow pinning', () => {
+  const { branchFacts, defaultBranchCell, requiredCheckCell, requiredCheckTarget, releaseTagsCell, workflowCells } = mod;
+  const none = branchFacts([], null);
+  assert.equal(defaultBranchCell(none).status, 'differs');
+  assert.equal(defaultBranchCell(none, null, 'classic protection: HTTP 403').status, 'unreadable');
+  // A ruleset that is already enough makes the cell ok even when the classic protection could not be read.
+  const history = [{ type: 'non_fast_forward' }, { type: 'deletion' }];
+  const enough = branchFacts([{ type: 'pull_request', parameters: { required_approving_review_count: 1 } }, ...history], null);
+  assert.equal(defaultBranchCell(enough, null, 'classic protection: HTTP 403').status, 'ok');
+  // No approval is not enough for the default target; force push allowed by classic protection is not either.
+  assert.equal(defaultBranchCell(branchFacts([{ type: 'pull_request', parameters: { required_approving_review_count: 0 } }, ...history], null)).status, 'differs');
+  assert.equal(defaultBranchCell(branchFacts([], { required_pull_request_reviews: { required_approving_review_count: 1 }, allow_force_pushes: { enabled: true }, allow_deletions: { enabled: false } })).status, 'differs');
+  // Judged by the configured kinds: minimal needs only the history rules, protection a pull request without
+  // approval, review also the review settings of --check.
+  assert.equal(defaultBranchCell(branchFacts(history, null), ['minimal']).status, 'ok');
+  assert.equal(defaultBranchCell(branchFacts([{ type: 'pull_request', parameters: { required_approving_review_count: 0 } }, ...history], null), ['protection']).status, 'ok');
+  assert.match(defaultBranchCell(enough, ['protection', 'review']).current, /missing: last push approved by another, stale approvals dismissed, code owner review$/);
+  const full = branchFacts([{ type: 'pull_request', parameters: { required_approving_review_count: 1, require_last_push_approval: true, dismiss_stale_reviews_on_push: true, require_code_owner_review: true } }, ...history], null);
+  assert.equal(defaultBranchCell(full, ['protection', 'review']).status, 'ok');
+  assert.equal(defaultBranchCell(none, ['tags']).status, 'n/a');
+  // The required check: the entry --check puts into the protection ruleset; a context any source may satisfy differs.
+  const target = requiredCheckTarget('baseline / gate', ACTIONS_APP_ID);
+  assert.deepEqual(target, rulesetBody(CFG, REPO, 'protection', null, ACTIONS_APP_ID).rules.find((r) => r.type === 'required_status_checks').parameters.required_status_checks.at(-1));
+  assert.equal(requiredCheckCell(branchFacts([], { required_status_checks: { contexts: ['baseline / gate'], checks: [{ context: 'baseline / gate', app_id: ACTIONS_APP_ID }] } }), target).status, 'ok');
+  assert.equal(requiredCheckCell(branchFacts([], { required_status_checks: { contexts: ['baseline / gate'], checks: [{ context: 'baseline / gate', app_id: null }] } }), target).status, 'differs');
+  assert.equal(requiredCheckCell(branchFacts([], { required_status_checks: { contexts: ['baseline / gate'] } }), target).status, 'differs');
+  assert.equal(requiredCheckCell(branchFacts([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'baseline / gate', integration_id: 1 }] } }], null), target).status, 'differs');
+  assert.match(requiredCheckCell(branchFacts([{ type: 'required_status_checks', parameters: { required_status_checks: [{ context: 'baseline / gate' }] } }], null), target).current, /baseline \/ gate \(any source\); "baseline \/ gate" is not required from app 15368$/);
+  assert.equal(requiredCheckCell(none, null, { appProblem: 'github-actions: HTTP 404', context: 'baseline / gate' }).status, 'unreadable');
+  assert.equal(requiredCheckCell(none, target, { kinds: ['minimal'] }).status, 'n/a');
+  // Release tags: rules, ref patterns, exclusions and bypass, as --check sets the ruleset tags.
+  const tagRules = [{ type: 'deletion' }, { type: 'non_fast_forward' }, { type: 'update' }];
+  const good = { name: 't', bypass_actors: [], conditions: { ref_name: { include: ['refs/tags/v*'], exclude: [] } }, rules: tagRules };
+  assert.equal(releaseTagsCell([good]).status, 'ok');
+  assert.equal(releaseTagsCell([{ ...good, rules: [...tagRules.slice(0, 2), { type: 'update', parameters: { update_allows_fetch_and_merge: true } }] }]).status, 'differs');
+  // The reviewer's probe: a ruleset that protects no tag and that anyone with the bypass may skip.
+  const probe = releaseTagsCell([{ name: 'probe', bypass_actors: [{ actor_id: 5, actor_type: 'Integration', bypass_mode: 'always' }], conditions: { ref_name: { include: [], exclude: ['~ALL'] } }, rules: tagRules }]);
+  assert.equal(probe.status, 'differs');
+  assert.match(probe.current, /includes no tag, excludes ~ALL, bypass Integration \(always\)$/);
+  assert.equal(releaseTagsCell([{ ...good, conditions: { ref_name: { include: ['refs/tags/v*'], exclude: ['refs/tags/v0*'] } } }]).status, 'differs');
+  assert.equal(releaseTagsCell([{ ...good, bypass_actors: undefined }]).status, 'unreadable');
+  // With the configuration's patterns the ruleset must include them.
+  assert.equal(releaseTagsCell([good], ['refs/tags/v*']).status, 'ok');
+  assert.match(releaseTagsCell([good], ['refs/tags/release-*']).current, /does not include refs\/tags\/release-\*/);
+  assert.equal(releaseTagsCell([], false).status, 'n/a');
+  // Without the configuration the include must cover release tags (refs/tags/v1.2.3).
+  const covers = (include) => releaseTagsCell([{ ...good, conditions: { ref_name: { include, exclude: [] } } }]);
+  for (const include of [['~ALL'], ['v*'], ['refs/tags/*'], ['refs/tags/release-*', 'refs/tags/v*']]) assert.equal(covers(include).status, 'ok', JSON.stringify(include));
+  assert.match(covers(['refs/tags/release-*']).current, /does not cover release tags \(refs\/tags\/v1\.2\.3\)$/);
+  // Workflows: a uses that cannot be read is a finding (fail closed); a caller that is unreadable stays unreadable.
+  const cells = workflowCells([{ path: 'a.yml', text: 'jobs:\n  a:\n    steps: [uses: x/y@v1]\n' }], ['b.yml (HTTP 403)']);
+  assert.equal(cells.pinnedActions.status, 'differs');
+  assert.equal(cells.baselineCaller.status, 'unreadable');
+  assert.deepEqual(workflowCells([], []), { baselineCaller: { status: 'differs', current: 'no workflow file' }, pinnedActions: { status: 'n/a', current: 'no workflow file' } });
+  // A third-party reusable workflow at a branch is not judged for pinning, as in --check-workflows, and is named.
+  const reusable = workflowCells([{ path: 'c.yml', text: `jobs:\n  a:\n    uses: someone/else/.github/workflows/w.yml@main\n  b:\n    steps:\n      - uses: actions/checkout@${OV_SHA}\n` }]);
+  assert.deepEqual(reusable.pinnedActions, { status: 'ok', current: '2 uses, every action pinned; 1 reusable workflow(s) not judged for pinning: someone/else/.github/workflows/w.yml@main', note: '1 reusable workflow(s) not judged for pinning' });
+});
+
+test('--overview: the required check from its App, tag rulesets judged by patterns and bypass, kinds from --config, an empty repository', async () => {
+  const w = ov.state.w;
+  const repoOf = (name) => w.repos.find((r) => r.name === name);
+  // The classic check of bravo may be satisfied by any source; alpha's tag ruleset is the reviewer's probe.
+  repoOf(OV.classic).classic.required_status_checks = { strict: false, contexts: ['baseline / gate'], checks: [{ context: 'baseline / gate', app_id: null }] };
+  Object.assign(repoOf(OV.full).rulesets[1], { bypass_actors: [{ actor_id: 5, actor_type: 'Integration', bypass_mode: 'always' }], conditions: { ref_name: { include: [], exclude: ['~ALL'] } } });
+  // charlie is empty, as GitHub says it (Branch not found, This repository is empty); bravo reads size 0 but has
+  // content (GitHub computes the size later): it is judged as any other repository.
+  repoOf(OV.bare).empty = true;
+  repoOf(OV.bare).size = 0;
+  repoOf(OV.classic).size = 0;
+  const run = await overviewRun();
+  assert.equal(run.code, 0, run.stderr);
+  assert.match(detail(run.stdout, OV.classic, 'required check'), /\| differs \| required: baseline \/ gate \(any source\); "baseline \/ gate" is not required from app 15368$/);
+  assert.match(detail(run.stdout, OV.full, 'release tags'), /\| differs \| release-tags on no tag: includes no tag, excludes ~ALL, bypass Integration \(always\)$/);
+  assert.deepEqual(statusesOf(run.stdout, OV.bare), ['n/a', 'n/a', 'differs', 'differs', 'differs', 'differs', 'differs', 'n/a', 'n/a']);
+  assert.match(detail(run.stdout, OV.bare, 'default branch'), /\| n\/a \| the default branch main does not exist \(GitHub: Branch not found/);
+  assert.ok(ov.state.requests.some((r) => r.path === `/repos/${ORG}/${OV.bare}/branches/main/protection`), 'the requests are sent; GitHub decides');
+  assert.deepEqual(statusesOf(run.stdout, OV.classic), ['ok', 'differs', 'differs', 'differs', 'differs', 'differs', 'differs', 'ok', 'differs']);
+  assert.match(detail(run.stdout, OV.classic, 'pinned actions'), /\| differs \| 2 not pinned/);
+  // Without the App the required check cannot be judged.
+  ov.state.failPrefix.push('/apps/');
+  const noApp = await overviewRun();
+  assert.equal(noApp.code, 0, noApp.stderr);
+  assert.equal(statusesOf(noApp.stdout, OV.full)[1], 'unreadable');
+  assert.match(noApp.stdout, /of app not resolved/);
+
+  // With --config each managed repository is judged against its configured kinds and tag patterns.
+  ov.state.w = overviewWorld();
+  ov.state.failPrefix = [`/repos/${ORG}/${OV.locked}/`];
+  const { file } = configFile('ov-kinds.json', (c) => {
+    c.repositories[0].name = OV.full;
+    c.repositories[0].id = 3001;
+    c.repositories[0].rulesets.tags.patterns = ['refs/tags/release-*'];
+    c.repositories[1].name = OV.classic;
+    c.repositories[1].id = 3002;
+  });
+  const kinds = await overviewRun([], { config: file });
+  assert.equal(kinds.code, 0, kinds.stderr);
+  // alpha: review configured, so the review settings of --check count; its tag ruleset lacks the configured pattern.
+  assert.match(detail(kinds.stdout, OV.full, 'default branch'), /\| differs \| .*missing: last push approved by another, stale approvals dismissed, code owner review$/);
+  assert.match(detail(kinds.stdout, OV.full, 'release tags'), /\| differs \| .*does not include refs\/tags\/release-\*$/);
+  // bravo: only minimal configured; its classic protection is enough, the required check and tags are not its target.
+  assert.deepEqual(statusesOf(kinds.stdout, OV.classic).slice(0, 3), ['ok', 'n/a', 'n/a']);
+  // An unmanaged repository keeps the default target.
+  assert.deepEqual(statusesOf(kinds.stdout, OV.bare).slice(0, 3), ['differs', 'differs', 'differs']);
+});
+
+test('--overview: a list longer than it reads marks the overview incomplete (exit 1)', async () => {
+  ov.state.endless.add(`/repos/${ORG}/${OV.full}/rules/branches/main`);
+  const rules = await overviewRun();
+  assert.equal(rules.code, 1, rules.stdout);
+  assert.equal(ov.state.requests.filter((r) => r.path === `/repos/${ORG}/${OV.full}/rules/branches/main`).length, 100);
+  assert.match(rules.stdout, new RegExp(`^OVERVIEW INCOMPLETE: lists longer than the overview reads: ${OV.full}: rules of the default branch \\(more than 100 pages of 100, not all read\\); 5 of 5 listed repositories read, nothing changed$`, 'm'));
+  // The repositories are all read; only the overview as a whole is not complete.
+  assert.deepEqual(statusesOf(rules.stdout, OV.classic).slice(0, 2), ['ok', 'ok']);
+
+  ov.state.requests = [];
+  ov.state.endless = new Set([`/orgs/${ORG}/repos`]);
+  const file = join(dir, 'overview-truncated.json');
+  const repos = await overviewRun(['--json', file]);
+  assert.equal(repos.code, 1, repos.stdout);
+  assert.equal(ov.state.requests.filter((r) => r.path === `/orgs/${ORG}/repos`).length, 100);
+  assert.match(repos.stdout, /^organization .*: 2 \(the list is incomplete\) repositories/m);
+  assert.match(repos.stdout, /^OVERVIEW INCOMPLETE: lists longer than the overview reads: the list of repositories \(more than 100 pages of 100, not all read; 200 read\); 2 of 2 listed repositories read, the list of repositories is incomplete, nothing changed$/m);
+  const json = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(json.complete, false);
+  assert.equal(json.listComplete, false);
+});
+
+test('--overview: a stop inside the list or the organization block keeps and prints what was read', async () => {
+  ov.state.limitAt = `GET /orgs/${ORG}/repos`;
+  // The limit hits the first page of the list: nothing listed, the organization rows are printed.
+  let run = await overviewRun();
+  assert.equal(run.code, 1);
+  assert.match(rowOf(run.stdout, `org ${ORG}: two-factor authentication required`), /\| differs$/);
+  assert.match(run.stdout, /^OVERVIEW INCOMPLETE: .*the list of repositories stopped after 0; 0 of 0 listed repositories read, the list of repositories is incomplete/m);
+
+  // The reserve is reached before page 2: the two repositories of page 1 are rows "not read", the list is incomplete.
+  ov.state.requests = [];
+  ov.state.limitAt = null;
+  ov.state.remaining = 59;
+  run = await overviewRun();
+  assert.equal(run.code, 1, run.stdout);
+  assert.deepEqual(ov.state.requests.filter((r) => r.path === `/orgs/${ORG}/repos`).map((r) => r.query.page), ['1']);
+  assert.match(run.stdout, /^OVERVIEW INCOMPLETE: only 49 requests are left .*; the list of repositories stopped after 2; 0 of 2 listed repositories read, the list of repositories is incomplete, nothing changed$/m);
+  assert.deepEqual(statusesOf(run.stdout, OV.full), Array(9).fill('not read'));
+
+  // A stop inside the organization block keeps the rows read before it.
+  ov.state.requests = [];
+  ov.state.remaining = null;
+  ov.state.limitAt = `GET /orgs/${ORG}/actions/permissions`;
+  run = await overviewRun();
+  assert.equal(run.code, 1);
+  assert.match(rowOf(run.stdout, `org ${ORG}: workflow token permissions`), /\| differs$/);
+  assert.equal(rowOf(run.stdout, `org ${ORG}: Actions policy`), undefined);
+  assert.match(run.stdout, /^OVERVIEW INCOMPLETE: GET \/orgs\/.*\/actions\/permissions: HTTP 403: API rate limit exceeded/m);
+});
+
+test('--overview: more tag rulesets or workflow files than it reads, and a failed later page of the list, make it incomplete', async () => {
+  const full = ov.state.w.repos.find((r) => r.name === OV.full);
+  const tagRuleset = full.rulesets[1];
+  for (let i = 0; i < 21; i += 1) full.rulesets.push({ ...clone(tagRuleset), id: 100 + i, name: `tags-${i}` });
+  let run = await overviewRun();
+  assert.equal(run.code, 1, run.stdout);
+  assert.equal(ov.state.requests.filter((r) => /\/rulesets\/1\d\d$/.test(r.path)).length, 19, 'the first 20 active tag rulesets are read');
+  assert.match(run.stdout, new RegExp(`^OVERVIEW INCOMPLETE: lists longer than the overview reads: ${OV.full}: tag rulesets \\(more than 20 active tag rulesets \\(22\\), the first 20 read\\); 5 of 5 listed`, 'm'));
+
+  ov.state.w = overviewWorld();
+  ov.state.requests = [];
+  const files = ov.state.w.repos.find((r) => r.name === OV.full).workflows;
+  for (let i = 0; i < 101; i += 1) files.set(`w${String(i).padStart(3, '0')}.yml`, `jobs:\n  a:\n    steps:\n      - uses: actions/checkout@${OV_SHA}\n`);
+  run = await overviewRun();
+  assert.equal(run.code, 1, run.stdout);
+  assert.equal(ov.state.requests.filter((r) => r.path.startsWith(`/repos/${ORG}/${OV.full}/contents/.github/workflows/`)).length, 100);
+  assert.match(run.stdout, new RegExp(`^OVERVIEW INCOMPLETE: lists longer than the overview reads: ${OV.full}: workflow files \\(more than 100 workflow files \\(102\\), the first 100 read\\); 5 of 5 listed`, 'm'));
+  assert.equal(statusesOf(run.stdout, OV.full)[8], 'unreadable');
+
+  // A later page of the list of repositories fails: the repositories of page 1 are rows "not read".
+  ov.state.w = overviewWorld();
+  ov.state.requests = [];
+  ov.state.failPage = '2';
+  run = await overviewRun();
+  assert.equal(run.code, 1, run.stdout);
+  assert.deepEqual(statusesOf(run.stdout, OV.full), Array(9).fill('not read'));
+  assert.deepEqual(statusesOf(run.stdout, OV.off), Array(9).fill('not read'));
+  assert.match(run.stdout, /^OVERVIEW INCOMPLETE: the repositories of .*: HTTP 502: Server Error; the list of repositories stopped after 2; 0 of 2 listed repositories read, the list of repositories is incomplete, nothing changed$/m);
 });

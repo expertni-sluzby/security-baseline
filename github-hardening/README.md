@@ -30,8 +30,10 @@ record the commit and the file's sha256, and test that the copy matches. Never f
     node github-hardening.mjs --config <file> --check
     node github-hardening.mjs --config <file> --only <stage> [--only <stage> ...] [--yes]
     node github-hardening.mjs --config <file> --check-workflows <directory>
+    node github-hardening.mjs --overview <organization> [--config <file>] [--required-check <context>] [--json <file>]
 
-`--config` is required; there is no default file.
+`--config` is required for the first three; there is no default file. `--overview` needs none (*Organization
+overview* below).
 
 - `--check` only reads. It prints one table, setting | current | target | status, and a closing line. Status: `ok`
   (as the target), `info`, `differs` (the script would set it), `manual` (set by hand, or only read by the script),
@@ -52,6 +54,102 @@ record the commit and the file's sha256, and test that the copy matches. Never f
 
 **Why `--check` is not run in CI.** It needs an organization owner's token, and such a token in CI is exactly the
 long-lived, powerful credential the Adoptium chain started from. `--check-workflows` needs no token and belongs in CI.
+
+## Organization overview
+
+`--overview <organization>` shows, for **every** repository of an organization, how far it is from the target of this
+tool, without a configuration and **without any write**. It is for the time before the target is enforced: an
+organization whose projects would break if the settings were enforced at once can see the state now, and each
+project then moves on its own.
+
+**Who runs it.** An owner of the organization, with their own `gh` login, from a pinned copy as above. The token needs
+`repo` (private repositories, their settings, rulesets, branch protection and workflow files) and `admin:org` (the
+organization's Actions rows); `gh auth refresh --scopes admin:org`. GitHub has no read-only variant of these scopes for
+a classic token; the overview itself only reads. With a missing scope, or as a member who is not an owner, the run goes
+on and the cells it cannot read are `unreadable`; it says so on standard error.
+
+**The report is sensitive.** It lists the weaknesses of every repository, private ones included: which default branch
+has no protection, which tags anyone may move, which workflow runs unpinned code. Do not publish it, do not attach it
+to an issue or a pull request, and do not run the overview in CI, where the logs are visible to everyone with read
+access (it also needs an owner token, see *Why `--check` is not run in CI*). `--json` writes the file with mode 0600
+(owner only); keep it out of any repository.
+
+**It only reads.** Every request is a GET; the request function refuses any other method that has not passed the write
+guard, and the overview never calls the guard. The tests run it against a fake GitHub that records every method and
+fail on any request that is not a GET.
+
+**How it fits the stages.**
+
+1. `--overview` across the organization: visibility, nothing enforced.
+2. Per project: its own configuration and the stages `actions`, `repository`, `rulesets` (*Stages and their order*).
+   `--overview <organization> --config <file>` marks the repositories a configuration names as `managed` (`yes`, `no`,
+   or `id differs` when the name matches but the id does not) and judges a managed repository against its configured
+   rulesets (below).
+3. When the projects are migrated: the organization-level settings, `--only org`.
+
+**Output.** On standard output: the organization block (the `--check` rows of the organization and the organization
+settings only the overview reads), one table with a row per repository (sorted by name) and a column per item below,
+each cell `ok`, `differs`, `manual`, `unreadable` or `n/a`; then one line for every cell that is not `ok` with what was
+found; an `ok` cell with a note (reusable workflows not judged) gets such a line too; then a summary per column (how many repositories are `ok`, and the count of every other status) and a closing
+line. Archived repositories are rows of `n/a` and get no request. `--json <file>` writes the same data as JSON
+(`columns`, `organizationSettings`, `repositories[].cells.<key>.{status,current}`, `summary`, `complete`, `stopped`,
+`listComplete`, `truncated`) for a later comparison. No token is printed or written.
+
+**Exit code.** 0 whenever the overview completed, however many cells differ: it is visibility, not enforcement. 1 on
+an error, and when it did not see everything: it stopped before the end (an error, the rate limit), or a list was
+longer than it reads (more than 100 pages of 100: the repositories of the organization, the rules of a default branch,
+the rulesets of a repository or of the organization; more than 20 active tag rulesets or 100 workflow files of one
+repository); the message names each such list and its limit. It then still prints, and writes, what it read: the
+organization rows read before the stop; every repository listed before it, also when a later page of the list failed
+(`not read` when its settings were not read); how many were listed and that the list is incomplete; and why it
+stopped. A later `--fail-on <column>` could turn it into a gate; it does not exist.
+
+**The rate limit.** The overview reads `x-ratelimit-remaining` from every answer and stops before a request when fewer
+than 50 requests are left, and at the first answer that says the primary or a secondary rate limit is exceeded (403 or
+429 with no requests left, a `retry-after` header, or a message about the rate limit). It never retries; the message
+says when to run it again. A repository costs about 10 requests plus one per workflow file.
+
+**A 403 or 404 on one repository** is `unreadable` in that cell only; the overview goes on. A column is `n/a` for an
+empty repository only when GitHub itself says so: the repository object has no default branch, or the branch protection
+answers 404 "Branch not found" (then the workflow columns are `n/a` too), or the workflows path answers 404 "This
+repository is empty". The `size` of the list is not used: GitHub computes it later, and a new repository with content
+can read 0.
+
+**The target of a repository.** A repository that `--config` names with its id is judged against its configured
+rulesets, as `--check` judges it: `review` needs a pull request with at least 1 approval, the last push approved by
+someone else, stale approvals dismissed and code owner review; `protection` a pull request (no approval) and the
+required check; `minimal` only no force push and no deletion; `tags` its configured `patterns`. A kind it does not
+configure is `n/a`. Every other repository is judged against the **default target**: a pull request with at least 1
+approval, no force push, no deletion, the required check, and a tag ruleset whose include covers release tags (a
+pattern that matches `refs/tags/v1.2.3`: `~ALL`, `refs/tags/v*`, `v*`, `refs/tags/*`; `refs/tags/release-*` alone does
+not). The default target does not
+judge last push approval, stale review dismissal or code owner review, and it asks for an approval, so a repository
+whose own configuration has only `protection` or `minimal` shows `differs` until `--config` names it.
+
+| Column | `ok` when | Endpoint (GET) |
+|---|---|---|
+| default branch | as *The target of a repository*, by any active ruleset (of the repository or the organization) or by classic branch protection | `/repos/{org}/{repo}/rules/branches/{branch}`, `/repos/{org}/{repo}/branches/{branch}/protection` (404 "Branch not protected": none) |
+| required check | the required check (`--required-check`, else `requiredCheck.context` of `--config`, else `baseline / gate`) is required **from the App** `requiredCheck.appSlug` (default `github-actions`), exactly the entry `--check` writes: `integration_id` of a rule, `app_id` of classic protection. A context that any source may satisfy (no App, or another App) is `differs`; when the App cannot be resolved the cell is `unreadable` | same, and `/apps/{app_slug}` |
+| release tags | an active tag ruleset holds deletion, non_fast_forward and update (without fetch and merge), includes the configured `patterns` (default target: an include that covers `refs/tags/v1.2.3`), excludes nothing (`--check` drops exclusions) and has no bypass actor; a ruleset whose `bypass_actors` GitHub does not return is `unreadable` | `/repos/{org}/{repo}/rulesets?includes_parents=true&targets=tag`, `.../rulesets/{id}?includes_parents=true` |
+| workflow token | `default_workflow_permissions: read`, `can_approve_pull_request_reviews: false` | `/repos/{org}/{repo}/actions/permissions/workflow` |
+| Actions policy | `allowed_actions: selected`, `sha_pinning_required: true`, GitHub's own actions allowed, no "verified" actions; `n/a` when Actions are off | `/repos/{org}/{repo}/actions/permissions`, `.../selected-actions` |
+| fork pull requests | as the stage `actions` sets them (public: approval for all external contributors; private and internal: fork runs off, no write token, no secrets); `n/a` when Actions are off | `.../fork-pr-contributor-approval` or `.../fork-pr-workflows-private-repos` |
+| secret scanning | secret scanning and push protection enabled | `security_and_analysis` of `/orgs/{org}/repos` |
+| baseline caller | a workflow file on the default branch has a `uses` of `expertni-sluzby/security-baseline` | `/repos/{org}/{repo}/contents/.github/workflows`, `.../contents/.github/workflows/{file}` |
+| pinned actions | every action of those files is pinned to a full commit SHA and every `docker://` image to a sha256 digest, as `--check-workflows` demands; a `uses` it cannot read is a finding; `n/a` without a workflow file. As in `--check-workflows`, a **reusable workflow** (`owner/repo/.github/workflows/x.yml@ref`) is not judged for pinning, also not a third-party one at a branch: the cell names every one it did not judge (the text of a cell is cut at 500 characters), and an `ok` cell with such a workflow gets a line among the details | same |
+
+The list of repositories is `/orgs/{org}/repos?type=all`, all pages. The organization block adds to the `--check`
+rows: the 2FA requirement (`ok` or `differs` when GitHub returns it, which it does to an owner), the organization's
+Actions policy and allowed actions, its two fork pull request settings (`/orgs/{org}/actions/permissions[/...]`), and
+its rulesets (`/orgs/{org}/rulesets`, shown only). The token policies stay `manual`: they have no REST API.
+
+**What it cannot read.** The bypass actors behind the rules of a branch (the rules endpoint does not return them, so
+a protected branch can still have a bypass); `enforce_admins` of classic protection, which is not judged; local actions
+(`uses: ./...`) of a workflow, which are not followed; which `allowedActionPatterns` a repository needs (the number of
+allowed patterns is shown, they are not compared); whether a reusable workflow it calls is allowed. An answer larger
+than 1 MiB (the cap of every request of this script), a timeout or a lost connection stops the overview like the rate
+limit does. What a cell shows is what GitHub returns to the signed-in account; the overview has not been run against
+GitHub, only against the fake API of the tests (*Not verified*).
 
 ## Stages and their order
 
@@ -205,5 +303,11 @@ the order verify the ones that matter for a merge.
 ## Tests
 
     node --test github-hardening/test/unit.test.mjs
+
+They cover the overview too: a second fake GitHub with several pages of repositories, an archived one, an empty one,
+one with the whole target, one with nothing, one that answers 403, a baseline caller with an unpinned action, a check
+that any source may satisfy, a tag ruleset that protects no tag, the targets of `--config`, lists longer than the
+overview reads, stops inside the list and the organization block, the JSON and its mode, the rate limit and that the
+overview sends only GET.
 
 The self-test workflow (`.github/workflows/self-test.yml`, job `github-hardening`) runs them on every pull request.
