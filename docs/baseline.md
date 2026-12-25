@@ -274,6 +274,18 @@ downloads its database from `grype.anchore.io` into the job's temporary director
 older than five days. Reports are artifacts (public on a public repo): gitleaks runs with
 `--redact`, TruffleHog values are replaced before upload.
 
+## GitHub settings (github-hardening)
+
+`baseline / gate` protects a repository only if the default branch requires it and nobody can push around it. The
+tool [`github-hardening/`](../github-hardening/README.md) reads and, run by an organization owner, sets the GitHub
+settings around it: the rulesets of the default branch and the release tags, the default `GITHUB_TOKEN`
+permissions, the allowed actions pinned to a SHA, the fork pull request setting and secret scanning. A consumer copies
+`github-hardening.mjs` from a commit it has read, records that commit and the file's sha256, and keeps its own
+configuration (its organization, repositories and ids). It never runs the script from `@v1` or `main`: the script runs
+with an owner token. Its offline mode `--check-workflows` checks, without a token, that every action a workflow uses
+is allowed and pinned; run it in the consumer's CI. The consumers of the tool and the commit each one copied:
+[consumers.md](consumers.md).
+
 ## Not yet (v1.x)
 
 More of our own rules (PLAN.md §7.1; the first ones: *Baseline rules*), scans of built container images (Syft's SBOM and
