@@ -39,7 +39,7 @@ file again; a security fix is announced to every row here.
 
 | Repository | Commit |
 |---|---|
-| `letco-ai/letco-security-solution` | pending: the merge commit of the pull request that adds the tool |
+| `letco-ai/letco-security-solution` | `d1dafe19dc4ee6d2baf34e711a727893d8595473` (release 1.6.0) |
 
 ## Checking the list
 

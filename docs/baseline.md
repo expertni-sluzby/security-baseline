@@ -283,8 +283,10 @@ permissions, the allowed actions pinned to a SHA, the fork pull request setting 
 `github-hardening.mjs` from a commit it has read, records that commit and the file's sha256, and keeps its own
 configuration (its organization, repositories and ids). It never runs the script from `@v1` or `main`: the script runs
 with an owner token. Its offline mode `--check-workflows` checks, without a token, that every action a workflow uses
-is allowed and pinned; run it in the consumer's CI. The consumers of the tool and the commit each one copied:
-[consumers.md](consumers.md).
+is allowed and pinned; run it in the consumer's CI. Its mode `--overview <organization>` only reads: it shows, for
+every repository of an organization, which of these settings it meets and whether it calls the baseline with pinned
+actions, before anything is enforced (an organization owner runs it; exit 0 whenever it completed). The consumers of
+the tool and the commit each one copied: [consumers.md](consumers.md).
 
 ## Not yet (v1.x)
 
