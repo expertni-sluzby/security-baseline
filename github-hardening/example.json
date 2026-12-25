@@ -1,0 +1,73 @@
+{
+  "description": "An example configuration of github-hardening (README.md, Configuration). The names and ids are invented; the tests run the script against a fake GitHub with exactly this file. Public facts only: no secret.",
+  "organization": {
+    "login": "example-org",
+    "id": 1001
+  },
+  "requiredCheck": {
+    "context": "baseline / gate",
+    "appSlug": "github-actions"
+  },
+  "allowedActionPatterns": [
+    "expertni-sluzby/security-baseline/.github/workflows/baseline.yml@v1",
+    "step-security/harden-runner@*"
+  ],
+  "repositories": [
+    {
+      "name": "example-app",
+      "id": 2001,
+      "description": "The main repository: its Actions and security settings, the two rulesets of the default branch and the release tags, and its CODEOWNERS.",
+      "settings": true,
+      "rulesets": {
+        "protection": {
+          "name": "main-protection",
+          "bypassActors": []
+        },
+        "review": {
+          "name": "main-review",
+          "bypassActors": [
+            {
+              "actor_id": null,
+              "actor_type": "OrganizationAdmin",
+              "bypass_mode": "pull_request"
+            }
+          ],
+          "note": "While one person reviews, an organization owner may merge a pull request without the review rules (only through a pull request, in the audit log). With a second reviewer: []."
+        },
+        "tags": {
+          "name": "release-tags",
+          "patterns": [
+            "refs/tags/v*"
+          ],
+          "bypassActors": []
+        }
+      },
+      "codeowners": {
+        "file": ".github/CODEOWNERS",
+        "owner": "example-owner",
+        "paths": [
+          "/.github/workflows/",
+          "/.github/CODEOWNERS"
+        ]
+      }
+    },
+    {
+      "name": "example-publish",
+      "id": 2002,
+      "description": "A repository that a tool writes straight to: only the minimal protection of its default branch.",
+      "rulesets": {
+        "minimal": {
+          "name": "publish-main-protection",
+          "bypassActors": []
+        }
+      },
+      "manual": [
+        {
+          "setting": "pull request required",
+          "current": "not set",
+          "target": "not set: a tool writes its files straight to the default branch"
+        }
+      ]
+    }
+  ]
+}

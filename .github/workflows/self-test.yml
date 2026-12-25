@@ -26,3 +26,24 @@ jobs:
       sast-push: full
       # Grype blocks here (with enforce), so the enforce path of the sbom job and the gate runs too.
       grype: enforce
+
+  # The tests of github-hardening (github-hardening/README.md) against its fake GitHub on 127.0.0.1. The Node.js of the
+  # runner image (ubuntu-24.04: Node.js 22, runner-images Ubuntu2404-Readme) runs them, so no setup action is added;
+  # the script needs Node.js 20 or later and nothing else.
+  github-hardening:
+    name: github-hardening tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@351661ca32ac09a36dc5ee2d536e3128f2a3c8ed # v2.22.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: node --test
+        run: |
+          node --version
+          node --test github-hardening/test/unit.test.mjs
