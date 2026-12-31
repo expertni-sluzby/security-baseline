@@ -3,8 +3,8 @@
 # - Release: a pull request adds or changes releases/next.md (first line the title, the rest the notes, both in Czech).
 #   The push of the merge to main starts this workflow. It counts the version from the latest release: the commits
 #   since then decide (conventional commits: feat -> minor, anything else -> patch, "!"/BREAKING CHANGE -> v2, which is
-#   never automatic), or "patch:" / "minor:" at the start of the first line. It waits until the self-test gate passed
-#   on that commit, creates the release there and moves the major tag. Every consumer on @vX runs it at its next run.
+#   never automatic), or "patch:" / "minor:" at the start of the first line. It waits until the self-test (its gate and
+#   the osv-maven tests) passed on that commit, creates the release there and moves the major tag. Every consumer on @vX runs it at its next run.
 # - By hand (Actions -> release -> Run workflow, or gh workflow run release.yml -f ...):
 #   `release=true` releases releases/next.md at the head of main (when the automatic run could not),
 #   `rollback=x.y.z` moves the major tag back to an existing release.
@@ -37,7 +37,7 @@ jobs:
   release:
     name: release
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 40 # the wait for the self-test takes up to 30
     environment: release
     concurrency:
       group: security-baseline-release
@@ -172,7 +172,7 @@ jobs:
             echo "reason=$reason"
           } >> "$GITHUB_OUTPUT"
           echo "$mode: $tag at $target, major tag $major ($reason)"
-      - name: Wait for the self-test gate on this commit
+      - name: Wait for the self-test on this commit
         if: steps.plan.outputs.mode == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -180,17 +180,23 @@ jobs:
           TARGET: ${{ steps.plan.outputs.target }}
         run: |
           set -euo pipefail
-          # The baseline must have passed on exactly the commit that is released (self-test.yml, job baseline / gate).
+          # Both checks of self-test.yml must have passed on exactly the commit that is released: the baseline on this
+          # repository (baseline / gate), and the tests of the Maven scan, which that run does not reach (osv-maven tests).
           for _ in $(seq 1 90); do
-            state=$(gh api "repos/$REPO/commits/$TARGET/check-runs?check_name=baseline%20%2F%20gate&per_page=20" \
-              --jq '[.check_runs[] | select(.app.slug == "github-actions")] | if length == 0 then "missing" elif all(.status == "completed") then (if any(.conclusion == "success") then "success" else "failure" end) else "running" end') || state=api-error
-            case "$state" in
-              success) echo "self-test gate passed on $TARGET"; exit 0 ;;
-              failure) echo "::error title=release::The self-test gate failed on $TARGET; nothing is released."; exit 1 ;;
-            esac
+            waiting=""
+            for check in "baseline / gate" "osv-maven tests"; do
+              state=$(gh api --method GET "repos/$REPO/commits/$TARGET/check-runs" -f "check_name=$check" -F per_page=20 \
+                --jq '[.check_runs[] | select(.app.slug == "github-actions")] | if length == 0 then "missing" elif all(.status == "completed") then (if any(.conclusion == "success") then "success" else "failure" end) else "running" end') || state=api-error
+              case "$state" in
+                success) ;;
+                failure) echo "::error title=release::The check \"$check\" failed on $TARGET; nothing is released."; exit 1 ;;
+                *) waiting+=" $check ($state)" ;;
+              esac
+            done
+            if [ -z "$waiting" ]; then echo "the self-test passed on $TARGET"; exit 0; fi
             sleep 20
           done
-          echo "::error title=release::The self-test gate did not finish on $TARGET within 30 minutes; nothing is released."
+          echo "::error title=release::The self-test did not finish on $TARGET within 30 minutes ($waiting ); nothing is released."
           exit 1
       - id: token
         if: steps.plan.outputs.mode != 'none'

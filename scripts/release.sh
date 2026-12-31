@@ -15,7 +15,7 @@ set -euo pipefail
 
 REPO=expertni-sluzby/security-baseline
 WORKFLOW=.github/workflows/baseline.yml
-GATE_CHECK="baseline / gate"
+CHECKS='["baseline / gate", "osv-maven tests"]' # the same two as in release.yml
 
 die() { echo "release.sh: $*" >&2; exit 1; }
 say() { echo "== $*"; }
@@ -84,9 +84,9 @@ status() {
   consumers
 }
 
-gate_passed() { # <sha>: the self-test gate of this commit succeeded
+gate_passed() { # <sha>: the self-test checks of this commit succeeded
   gh api "repos/$REPO/commits/$1/check-runs?per_page=100" \
-    --jq "[.check_runs[] | select(.name == \"$GATE_CHECK\" and .conclusion == \"success\")] | length > 0" | grep -qx true
+    --jq "[.check_runs[] | select(.conclusion == \"success\").name] as \$ok | $CHECKS - \$ok == []" | grep -qx true
 }
 
 move_major() { # <major> <sha>
