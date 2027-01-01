@@ -47,3 +47,28 @@ jobs:
         run: |
           node --version
           node --test github-hardening/test/unit.test.mjs
+
+  # The tests of scripts/osv-maven.py with the osv-scanner that baseline.yml pins, against Maven Central, deps.dev and
+  # osv.dev (this repository has no pom.xml, so the dependencies job above never reaches the second Maven scan).
+  osv-maven:
+    name: osv-maven tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@351661ca32ac09a36dc5ee2d536e3128f2a3c8ed # v2.22.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: python3 tests/osv-maven
+        run: |
+          set -euo pipefail
+          pin() { sed -n "s/^  $1: //p" .github/workflows/baseline.yml; }
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/osv-scanner" "https://github.com/google/osv-scanner/releases/download/v$(pin OSV_SCANNER_VERSION)/osv-scanner_linux_amd64"
+          echo "$(pin OSV_SCANNER_SHA256)  $RUNNER_TEMP/bin/osv-scanner" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/osv-scanner"
+          PATH="$RUNNER_TEMP/bin:$PATH" OSV_LIVE=1 python3 tests/osv-maven/test_osv_maven.py
