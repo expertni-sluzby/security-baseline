@@ -95,6 +95,15 @@ on:
           it answers; otherwise, and by default, Maven Central. See docs/baseline.md, "Maven mirror".
         type: string
         default: ""
+      maven-managed:
+        description: >-
+          How the advisories count that only the second Maven scan sees: in a pom.xml that takes every version from a
+          parent or a BOM, which osv-scanner alone skips without a word. "report" (the default for now): annotated, on
+          the Summary page and in DefectDojo, never blocking. "enforce": they block like the other dependency findings
+          (with enforce at fail-on), and so does anything in such a pom.xml that could not be checked, unless
+          .osv-maven-ignore exempts it. See docs/baseline.md, "Maven versions from a parent".
+        type: string
+        default: report
     secrets:
       DEFECTDOJO_TOKEN:
         required: false
@@ -327,7 +336,8 @@ jobs:
   dependencies:
     name: dependencies (osv-scanner)
     runs-on: ${{ fromJSON(inputs.runs-on) }}
-    timeout-minutes: 20
+    # The second Maven scan (scripts/osv-maven.py) takes up to ten minutes of it.
+    timeout-minutes: 30
     concurrency:
       group: ${{ github.event_name == 'pull_request' && format('{0}-{1}-baseline-dependencies', github.workflow, github.ref) || format('{0}-baseline-dependencies-{1}', github.workflow, github.run_id) }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -337,6 +347,11 @@ jobs:
       blocking: ${{ steps.verdict.outputs.blocking }}
       lockfiles: ${{ steps.verdict.outputs.lockfiles }}
       detail: ${{ steps.verdict.outputs.detail }}
+      reported: ${{ steps.verdict.outputs.reported }}
+      reported-detail: ${{ steps.verdict.outputs.reported-detail }}
+      unresolved: ${{ steps.verdict.outputs.unresolved }}
+      unresolved-blocking: ${{ steps.verdict.outputs.unresolved-blocking }}
+      unresolved-detail: ${{ steps.verdict.outputs.unresolved-detail }}
     steps:
       - uses: step-security/harden-runner@351661ca32ac09a36dc5ee2d536e3128f2a3c8ed # v2.22.0
         with:
@@ -344,6 +359,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # As in the secrets job, for scripts/osv-maven.py. Without the script the first scan still runs and counts; every
+      # pom.xml of the second one is then reported as not checked (a release must not newly block, docs/baseline.md).
+      - name: Check out the baseline's scripts (the commit of this workflow)
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .security-baseline
+          sparse-checkout: scripts
+          persist-credentials: false
+      - name: Move the scripts out of the scanned tree
+        env:
+          WORKFLOW_SHA: ${{ job.workflow_sha }}
+        run: |
+          set -euo pipefail
+          head=$(git -C .security-baseline rev-parse --verify HEAD 2>/dev/null) || head=""
+          # A script of another commit is never run.
+          if [ -n "$WORKFLOW_SHA" ] && [ "$head" = "$WORKFLOW_SHA" ] && [ -f .security-baseline/scripts/osv-maven.py ]; then
+            mv .security-baseline "$RUNNER_TEMP/security-baseline"
+          else
+            rm -rf .security-baseline
+            echo "::warning title=baseline scripts not found::The baseline's scripts could not be checked out at the commit of this workflow (job.workflow_sha '${WORKFLOW_SHA}', checked out '${head}'), so the second Maven scan does not run. Re-run the job; if it persists, report it in expertni-sluzby/security-baseline."
+          fi
       - name: Install osv-scanner (pinned, checksum-verified)
         run: |
           set -euo pipefail
@@ -371,29 +410,55 @@ jobs:
           # of ignored advisories) is passed explicitly, so that it covers the lockfiles in subdirectories too.
           config=()
           [ -f osv-scanner.toml ] && config=(--config osv-scanner.toml)
+          # --all-packages also lists the packages without a finding; osv-maven.py below needs them to see which pom.xml
+          # was never resolved, and leaves them out of reports/osv.json.
+          all="$RUNNER_TEMP/osv-all.json"
+          # The log quotes names from the repository's files. Between these two lines the runner takes no workflow
+          # command from it; the token is random, so the repository cannot end it.
+          quiet=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$quiet"
           set +e
-          osv-scanner scan source --recursive "${config[@]}" "${registry[@]}" --format json --output-file reports/osv.json .
-          rc=$?
+          osv-scanner scan source --recursive "${config[@]}" "${registry[@]}" --all-packages --format json --output-file "$all" . 2>&1 | tee "$RUNNER_TEMP/osv.log"
+          rc=${PIPESTATUS[0]}
           set -e
+          echo "::$quiet::"
           # 0 = clean, 1 = vulnerabilities found, 128 = no lockfiles; anything else is a crash.
           case "$rc" in
             0|1) ;;
-            128) echo '{"results":[]}' > reports/osv.json; echo "No lockfiles found." ;;
+            128) echo '{"results":[]}' > "$all"; echo "No lockfiles found." ;;
             *) echo "osv-scanner failed with exit code $rc"; exit "$rc" ;;
           esac
+          # osv-scanner never resolves a pom.xml whose versions all come from a parent or a BOM (Spring Boot) and does
+          # not say so. The script resolves those too, lists everything in a pom.xml that stays unchecked and writes
+          # reports/osv.json and reports/osv-maven.json (docs/baseline.md, "Maven versions from a parent").
+          rm -f reports/osv.json reports/osv-maven.json # the repository's own files of that name are not the result
+          echo "::stop-commands::$quiet"
+          maven=0
+          python3 -I "$RUNNER_TEMP/security-baseline/scripts/osv-maven.py" "$GITHUB_WORKSPACE" "$all" "$RUNNER_TEMP/osv.log" reports \
+            "$RUNNER_TEMP/osv-maven" "${config[@]}" "${registry[@]}" 2>&1 || maven=$?
+          echo "::$quiet::"
+          if [ "$maven" != 0 ] && ! jq -es 'length == 2' reports/osv.json reports/osv-maven.json >/dev/null 2>&1; then
+            # The script is missing, failed or was killed: the first scan's result counts, and nothing is known about the rest.
+            jq '.results = [ .results[]? | .packages = [ .packages[]? | select(.vulnerabilities or .groups) ] | select(.packages != []) ]' "$all" > reports/osv.json
+            jq -n --arg reason "the second Maven scan did not run (exit code $maven); see the log of the job" \
+              '{managed: [], unresolved: [{pom: "every pom.xml", managed: true, failed: true, missing: [], reason: $reason}], exempt: [], notes: []}' > reports/osv-maven.json
+          fi
       - id: verdict
         name: Verdict
         env:
           FAIL_ON: ${{ inputs.fail-on }}
           ENFORCE: ${{ inputs.enforce }}
+          MAVEN_MANAGED: ${{ inputs.maven-managed }}
         run: |
           set -euo pipefail
           min=7.0; [ "$FAIL_ON" = critical ] && min=9.0
           level=warning; [ "$ENFORCE" = true ] && level=error
           # One row per advisory and package version. osv-scanner reports a group per lockfile, so one
           # advisory in the four lockfiles of one module used to read as "4 findings".
-          jq --argjson min "$min" --arg ws "$GITHUB_WORKSPACE/" '
-            [ .results[]? as $r | $r.packages[]? as $p | $p.groups[]? as $g
+          # With maven-managed: report an advisory found only in poms of the second Maven scan is reported, never blocking.
+          jq --argjson min "$min" --arg ws "$GITHUB_WORKSPACE/" --arg mode "$MAVEN_MANAGED" --slurpfile maven reports/osv-maven.json '
+            ($maven[0].managed | map({key: ., value: true}) | from_entries) as $managed
+            | [ .results[]? as $r | $r.packages[]? as $p | $p.groups[]? as $g
               | ($g.max_severity | tonumber? // 0) as $sev
               | [ $p.vulnerabilities[]? | select(.id as $id | $g.ids | index($id)) ] as $vulns
               | { pkg: $p.package.name, version: $p.package.version, ids: $g.ids, sev: $sev, blocking: ($sev >= $min),
@@ -401,25 +466,72 @@ jobs:
                   summary: ([ $vulns[].summary // empty ] | first // ""),
                   fixed: ([ $vulns[].affected[]? | select(.package.name == $p.package.name) | .ranges[]?.events[]?.fixed // empty ] | unique) } ]
             | group_by([.pkg, .version, .ids]) | map(.[0] + { lockfiles: (map(.lockfile) | unique) } | del(.lockfile))
+            | map(.blocking as $at | ($mode == "enforce" or any(.lockfiles[]; $managed[.] | not)) as $counts
+                  | . + { blocking: ($at and $counts), reported: ($at and ($counts | not)) })
             | sort_by(-.sev, .pkg)' reports/osv.json > advisories.json
           n=$(jq '[.[] | select(.blocking)] | length' advisories.json)
+          reported=$(jq '[.[] | select(.reported)] | length' advisories.json)
           total=$(jq 'length' advisories.json)
           lockfiles=$(jq '[.[] | select(.blocking) | .lockfiles[]] | unique | length' advisories.json)
-          detail=$(jq -r '[.[] | select(.blocking)][:3]
+          line() { jq -r --arg f "$1" '[.[] | select(.[$f])][:3]
             | map("\(.pkg)@\(.version) \(.ids | join("/")) (CVSS \(.sev)\(if (.fixed | length) > 0 then ", fixed in \(.fixed | join(", "))" else ", no fixed version yet" end))")
-            | join("; ")' advisories.json | tr -d '\n\r')
-          [ "$n" -gt 3 ] && detail="$detail; +$((n - 3)) more"
+            | join("; ")' advisories.json | tr -d '\n\r'; }
+          detail=$(line blocking); [ "$n" -gt 3 ] && detail="$detail; +$((n - 3)) more"
+          rdetail=$(line reported); [ "$reported" -gt 3 ] && rdetail="$rdetail; +$((reported - 3)) more"
+          unresolved=$(jq '.unresolved | length' reports/osv-maven.json)
+          exempt=$(jq '.exempt | length' reports/osv-maven.json)
+          # What of the second Maven scan is unknown blocks like its findings: with maven-managed: enforce, and enforce.
+          ublocking=0; ulevel=warning
+          if [ "$MAVEN_MANAGED" = enforce ]; then ublocking=$(jq '[.unresolved[] | select(.managed)] | length' reports/osv-maven.json); ulevel=$level; fi
+          # The blocking ones first, so that the gate names them.
+          udetail=$(jq -r '[.unresolved | sort_by(.managed | not)[] | .pom + (if .missing == [] then "" else " (\(.missing[:3] | join(", ")))" end)]
+            | "\(.[:3] | join("; "))\(if length > 3 then "; +\(length - 3) more" else "" end)"' reports/osv-maven.json | tr -d '\n\r')
           echo "blocking=$n" >> "$GITHUB_OUTPUT"
           echo "lockfiles=$lockfiles" >> "$GITHUB_OUTPUT"
           echo "detail=$detail" >> "$GITHUB_OUTPUT"
-          jq -r --arg level "$level" "$JQ_GH"'[.[] | select(.blocking)][:10][]
+          echo "reported=$reported" >> "$GITHUB_OUTPUT"
+          echo "reported-detail=$rdetail" >> "$GITHUB_OUTPUT"
+          echo "unresolved=$unresolved" >> "$GITHUB_OUTPUT"
+          echo "unresolved-blocking=$ublocking" >> "$GITHUB_OUTPUT"
+          echo "unresolved-detail=$udetail" >> "$GITHUB_OUTPUT"
+          # First what was not checked: the runner shows only the first ten warnings and ten errors of a step.
+          jq -r --arg level "$ulevel" "$JQ_GH"'
+            (.unresolved | sort_by(.managed | not)[:5][]
+              | (if .managed then $level else "warning" end) as $l
+              | { file: (if .pom == "every pom.xml" then "" else .pom end), line: 0, end: 0,
+                  title: "dependency: \(.pom) not \(if .failed then "" else "fully " end)checked",
+                  msg: "\(if .failed then "Its libraries were not checked for advisories" else "Some of its libraries were not checked for advisories, the rest was" end): \(.reason)" }
+              | annotation($l)),
+            (.notes[:3][] | { file: ".osv-maven-ignore", line: .line, end: 0, title: "dependency: .osv-maven-ignore", msg: .note } | annotation("warning"))' reports/osv-maven.json
+          jq -r --arg level "$level" "$JQ_GH"'([.[] | select(.blocking)][:10] + [.[] | select(.reported)][:10])[]
+            | (if .blocking then $level else "warning" end) as $l
             | .file = .lockfiles[0] | .line = 0 | .end = 0
-            | .title = "dependency: \(.pkg)@\(.version) \(.ids | join("/"))"
+            | .title = "dependency: \(.pkg)@\(.version) \(.ids | join("/"))\(if .blocking then "" else " (maven-managed: report)" end)"
             | .msg = "CVSS \(.sev): \(.summary | rtrimstr(".")). \(if (.fixed | length) > 0 then "Fixed in \(.fixed | join(", "))." else "No fixed version yet." end) In \(.lockfiles | length) lockfile(s): \(.lockfiles[:5] | join(", "))\(if (.lockfiles | length) > 5 then ", ..." else "" end). https://osv.dev/vulnerability/\(.ids[0])"
-            | annotation($level)' advisories.json
+            | annotation($l)' advisories.json
           {
             echo "### Dependencies"
-            echo "$total advisories in total, $n at or above CVSS $min (in $lockfiles lockfile(s))."
+            echo "$total advisories in total, $n at or above CVSS $min (in $lockfiles lockfile(s))$( [ "$reported" = 0 ] || echo "; $reported more reported, not blocking (\`maven-managed: report\`)")."
+            if [ "$unresolved" != 0 ]; then
+              echo
+              echo "**Not (fully) checked: $unresolved pom.xml file(s).** What a pom.xml misses is not known to be safe. While any is listed here, DefectDojo closes no finding of osv-scanner."
+              echo
+              echo "| pom.xml | checked | reason |"
+              echo "|---|---|---|"
+              jq -r "$JQ_GH"'.unresolved[:50][] | "| `\(.pom | cell)` | \(if .failed then "nothing" else "in part" end) | \(.reason | cell) |"' reports/osv-maven.json
+              echo
+              echo "Fix: make the library resolvable, or exempt it with a reason in \`.osv-maven-ignore\` at the repository root (docs/baseline.md, Maven versions from a parent)."
+            fi
+            if [ "$exempt" != 0 ]; then
+              echo
+              echo "<details><summary>$exempt pom.xml file(s) not (fully) checked, exempt in .osv-maven-ignore</summary>"
+              echo
+              echo "| pom.xml | not checked | why it is exempt |"
+              echo "|---|---|---|"
+              jq -r "$JQ_GH"'.exempt[:50][] | "| `\(.pom | cell)` | \(.reason | cell) | \(.exempt | cell) |"' reports/osv-maven.json
+              echo
+              echo "</details>"
+            fi
             if [ "$n" != 0 ]; then
               echo
               echo "| CVSS | package | advisory | fixed in | lockfiles |"
@@ -429,13 +541,25 @@ jobs:
               echo
               echo "Fix: upgrade to a fixed version. An advisory whose vulnerable code this repository cannot reach is ignored in \`osv-scanner.toml\` at the repository root (\`[[IgnoredVulns]]\` with \`id\`, \`reason\` and \`ignoreUntil\`); one that is merely inconvenient is fixed, or accepted in DefectDojo (docs/baseline.md)."
             fi
-            if [ "$total" -gt "$n" ]; then
+            if [ "$reported" != 0 ]; then
               echo
-              echo "<details><summary>$((total - n)) below the threshold (reported, not blocking)</summary>"
+              echo "#### Maven versions from a parent (reported, not blocking: \`maven-managed: report\`)"
+              echo
+              echo "| CVSS | package | advisory | fixed in | pom.xml |"
+              echo "|---|---|---|---|---|"
+              jq -r "$JQ_GH"'[.[] | select(.reported)][:50][]
+                | "| \(.sev) | `\(.pkg | cell)@\(.version | cell)` | [\(.ids | join(", "))](https://osv.dev/vulnerability/\(.ids[0])) \(.summary | cell) | \(if (.fixed | length) > 0 then (.fixed | join(", ")) else "none yet" end) | \(.lockfiles | map("`\(cell)`") | join("<br>")) |"' advisories.json
+              if [ "$reported" -gt 50 ]; then echo; echo "+$((reported - 50)) more in the \`baseline-dependencies\` artifact (\`osv.json\`)."; fi
+              echo
+              echo "They block once the caller sets \`maven-managed: enforce\` (with \`enforce: true\`). Fix: upgrade the parent or the BOM that sets the version (docs/baseline.md, Maven versions from a parent)."
+            fi
+            if [ "$total" -gt "$((n + reported))" ]; then
+              echo
+              echo "<details><summary>$((total - n - reported)) below the threshold (reported, not blocking)</summary>"
               echo
               echo "| CVSS | package | advisory | fixed in |"
               echo "|---|---|---|---|"
-              jq -r "$JQ_GH"'[.[] | select(.blocking | not)][:30][]
+              jq -r "$JQ_GH"'[.[] | select((.blocking or .reported) | not)][:30][]
                 | "| \(.sev) | `\(.pkg | cell)@\(.version | cell)` | [\(.ids | join(", "))](https://osv.dev/vulnerability/\(.ids[0])) \(.summary | cell) | \(if (.fixed | length) > 0 then (.fixed | join(", ")) else "none yet" end) |"' advisories.json
               echo
               echo "</details>"
@@ -987,6 +1111,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}
           SECRETS_SCOPE: ${{ needs.secrets.outputs.scope }}
+          OSV_UNRESOLVED: ${{ needs.dependencies.outputs.unresolved }}
         run: |
           set -euo pipefail
           if [ -z "$DD_TOKEN" ]; then
@@ -1018,7 +1143,14 @@ jobs:
           secrets_close=false; [ "$SECRETS_SCOPE" = full ] && secrets_close=true
           upload gitleaks.json     "Gitleaks Scan"       "gitleaks"   "$secrets_close"
           upload trufflehog.json   "Trufflehog Scan"     "trufflehog" "$secrets_close"
-          upload osv.json          "OSV Scan"            "osv-scanner"
+          # A finding of a pom.xml that was not checked this time is missing from the report, not fixed; closing it would
+          # hide it. Findings are closed again once every pom.xml is checked or exempt (.osv-maven-ignore).
+          osv_close=true
+          if [ "$OSV_UNRESOLVED" != 0 ]; then
+            osv_close=false
+            echo "::warning title=DefectDojo closes no osv-scanner finding::${OSV_UNRESOLVED:-An unknown number of} pom.xml file(s) were not (fully) checked, so fixed dependency findings stay open in DefectDojo. The section Dependencies on the Summary page lists them; .osv-maven-ignore exempts one with a reason (docs/baseline.md, Maven versions from a parent)."
+          fi
+          upload osv.json          "OSV Scan"            "osv-scanner" "$osv_close"
           upload trivy-config.json "Trivy Scan"          "trivy config"
           upload semgrep.json      "Semgrep JSON Report" "semgrep"
           upload zizmor.sarif      "SARIF"               "zizmor"
@@ -1047,6 +1179,7 @@ jobs:
           FAIL_ON: ${{ inputs.fail-on }}
           BASELINE_RULES: ${{ inputs.baseline-rules }}
           GRYPE: ${{ inputs.grype }}
+          MAVEN_MANAGED: ${{ inputs.maven-managed }}
           RESULTS: ${{ toJSON(needs) }}
         run: |
           set -euo pipefail
@@ -1063,6 +1196,13 @@ jobs:
             *)
               echo "::error title=gate blocked (invalid input)::grype is '$GRYPE'; it takes report or enforce (docs/baseline.md)."
               summary "### Gate: failed" "" "The input grype is '$GRYPE'; it takes report or enforce."
+              exit 1 ;;
+          esac
+          case "$MAVEN_MANAGED" in
+            report|enforce) ;;
+            *)
+              echo "::error title=gate blocked (invalid input)::maven-managed is '$MAVEN_MANAGED'; it takes report or enforce (docs/baseline.md)."
+              summary "### Gate: failed" "" "The input maven-managed is '$MAVEN_MANAGED'; it takes report or enforce."
               exit 1 ;;
           esac
           # A scanner that did not finish is unknown, and unknown never passes. The sbom job is the exception while
@@ -1131,6 +1271,28 @@ jobs:
             if [ "$rc" != 0 ]; then d="${d:+$d; }$(get sast reported-detail)"; fi
             echo "::warning title=gate report (baseline rules, baseline-rules: report)::$rs secret and $rc SAST $(plural "$((rs + rc))" "finding|findings") of the baseline's own rules (publicly known framework default passwords): $d. Not blocking: baseline-rules is report. Full list: $where, sections Secrets and SAST."
             rows+="| baseline rules | secrets $rs, sast $rc | reported (baseline-rules: report) |"$'\n'
+          fi
+          # The second Maven scan while it is reported only, and what no scan resolved (docs/baseline.md, Maven versions
+          # from a parent).
+          rm=$(get dependencies reported); rm=${rm:-0}
+          if [ "$rm" != 0 ]; then
+            echo "::warning title=gate report (Maven versions from a parent, maven-managed: report)::$rm $(plural "$rm" "${noun[dependencies]}") at or above ${threshold[dependencies]}: $(get dependencies reported-detail). Not blocking: maven-managed is report. Full list: $where, section Dependencies."
+            rows+="| dependencies (Maven versions from a parent) | $rm at or above ${threshold[dependencies]} | reported (maven-managed: report) |"$'\n'
+          fi
+          um=$(get dependencies unresolved); um=${um:-0}
+          ub=$(get dependencies unresolved-blocking); ub=${ub:-0}
+          if [ "$um" != 0 ]; then
+            what="$um pom.xml $(plural "$um" "file was|files were") not (fully) checked: $(get dependencies unresolved-detail)"
+            how="Reasons: $where, section Dependencies. Fix: make the library resolvable, or exempt it with a reason in .osv-maven-ignore (docs/baseline.md, Maven versions from a parent)."
+            if [ "$ub" != 0 ] && [ "$ENFORCE" = true ]; then
+              echo "::error title=gate blocked by dependencies (pom.xml not checked, maven-managed: enforce)::$what. $how"
+              rows+="| dependencies | $um pom.xml not (fully) checked | **blocks** |"$'\n'
+              blocked+="- **dependencies**: $what. $how"$'\n'
+              fail=1
+            else
+              echo "::warning title=gate report (pom.xml not checked)::$what. $how"
+              rows+="| dependencies | $um pom.xml not (fully) checked | **unknown** |"$'\n'
+            fi
           fi
           # Grype while it is reported only (docs/baseline.md, SBOM and Grype).
           if [ "$GRYPE" = report ]; then

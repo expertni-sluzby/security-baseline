@@ -1,7 +1,7 @@
 # Releases
 
 `releases/next.md` is the next release. A pull request that adds or changes it releases its merge commit: the push to
-main starts `.github/workflows/release.yml`, which waits until the self-test gate passed on that commit, creates the
+main starts `.github/workflows/release.yml`, which waits until the self-test (its gate and the `osv-maven tests`) passed on that commit, creates the
 release and moves the major tag. Every consumer on `@v1` runs the release at its next run, with no change and no CI
 run in the consumer (docs/baseline.md, *Versions*). A pull request that does not touch the file releases nothing;
 changing it (even only a typo) is a release.

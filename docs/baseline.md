@@ -59,7 +59,7 @@ move to in a pull request.
 notes, both in Czech; [releases/README.md](../releases/README.md)). The code owner's review covers the change and the
 release. The push of the merge to main starts `release.yml`: it counts the version from the latest release (the
 commits since then: `feat` → minor, otherwise patch; or `patch:` / `minor:` on the first line; a breaking change is
-v2 and never automatic), waits until the self-test gate passed on that commit, creates the release there and moves
+v2 and never automatic), waits until the self-test (its gate and the `osv-maven tests`) passed on that commit, creates the release there and moves
 `v1`. A pull request that does not touch the file releases nothing. Tags are created and moved
 by the GitHub App `expertni-sluzby-baseline-release` (Contents write on this repository only), the bypass actor of the
 rulesets `release-tags-creation` and `major-tags`; its key is a secret of the environment `release` (main only).
@@ -87,13 +87,14 @@ its own `.../baseline.yml@vN`; every other unpinned reference stays a finding.
 | `grype` | `report` | how Grype's findings count (see *SBOM and Grype*): `report` lists and annotates them without blocking, and a failed `sbom` job does not fail the gate; `enforce` makes them block like the other scanners' findings (with `enforce`, at `fail-on`: High/Critical), and a failed `sbom` job fails the gate. Any other value fails the gate. |
 | `sast-jobs` | `2` | Semgrep worker processes (`--jobs`), each about one CPU; without a limit Semgrep starts one per CPU it sees, on a shared runner node all of the node's CPUs |
 | `maven-registry` | empty | mirror of Maven Central that osv-scanner reads poms from (see *Maven mirror*); empty = Maven Central |
+| `maven-managed` | `report` | how the advisories count that only the second Maven scan sees (see *Maven versions from a parent*): `report` lists and annotates them without blocking; `enforce` makes them block like the other dependency findings (with `enforce`, at `fail-on`), and so does a `pom.xml` of that scan that was not fully checked and is not exempt. Any other value fails the gate. |
 
 ## What runs
 
 | Job | Tool | Scope | Blocks |
 |---|---|---|---|
 | secrets | gitleaks (the repository's `.gitleaks.toml`, then the baseline's rules), TruffleHog `--only-verified` | PR: the PR's commits · push: the pushed commits · schedule/dispatch: full history | **always** on PR/push; full-history hits are warnings; baseline-rule hits only with `baseline-rules: enforce` |
-| dependencies | osv-scanner | all lockfiles, recursive; a root `osv-scanner.toml` applies to all of them | with `enforce`: CVSS ≥ 7 (≥ 9 for `critical`) |
+| dependencies | osv-scanner | all lockfiles, recursive; a `pom.xml` with its transitive dependencies as far as osv-scanner resolves them (limits: *Maven versions from a parent*); a root `osv-scanner.toml` applies to all of them | with `enforce`: CVSS ≥ 7 (≥ 9 for `critical`); what only the second Maven scan sees: only with `maven-managed: enforce` too |
 | iac | Trivy `config` | Dockerfile, Helm, Kubernetes, Terraform | with `enforce`: HIGH/CRITICAL |
 | sast | Semgrep `p/default` + the baseline's rules | PR: the changed files against the base, new findings (`sast-pull-request: diff`) · push: nothing (`sast-push: off`) · schedule/dispatch: whole repo; `.semgrepignore` respected | with `enforce`: ERROR/HIGH/CRITICAL; baseline-rule hits only with `baseline-rules: enforce` too |
 | workflows | zizmor | `.github/workflows/**` | with `enforce`: high |
@@ -106,7 +107,7 @@ test per tool; findings missing from a later run are closed. A run without a Sem
 `sast-push: off`) leaves the Semgrep test as it is; the scheduled run updates it. Secret findings are the exception:
 a push scans only the pushed commits, so its upload adds and reopens secret findings but never
 closes one; only a full-history scan (schedule, dispatch, a push without a usable base) closes
-them.
+them. osv-scanner closes none while a `pom.xml` is not fully checked (*Maven versions from a parent*).
 
 A leaked secret that has been rotated stays in the git history and keeps being reported. Once it
 is rotated (and only then), add its gitleaks fingerprint (`commit:file:rule:line`, in the run's
@@ -119,6 +120,10 @@ A dependency advisory whose vulnerable code the consumer cannot reach is ignored
 next to each lockfile, so the workflow passes the root one with `--config`, covering every
 lockfile. An advisory that is merely inconvenient is not ignored: it is fixed, or accepted in
 DefectDojo.
+
+To ignore an advisory in one project only, put the `osv-scanner.toml` next to that project's lockfile or `pom.xml`: it
+applies to that directory, and the same advisory elsewhere is still reported. This works only in a repository without a
+root `osv-scanner.toml`: a root file replaces all the others, which are then not read.
 
 ## Baseline rules
 
@@ -203,6 +208,61 @@ request although nothing is wrong with it. A consumer whose runners have a mirro
 `maven-registry` (without a trailing path to an artifact, e.g. `http://<mirror>/maven2`). The job first asks the mirror
 for one pom and reads Maven Central when it does not answer. The advisories come from osv.dev either way.
 
+### Maven versions from a parent
+
+osv-scanner drops a dependency without a version before it resolves transitive dependencies, and never resolves a
+`pom.xml` that has none left. A `pom.xml` that takes every version from a parent or a BOM, the usual Spring Boot
+service, was therefore reported clean without being checked: no finding, no error (2.6.0 to 2.8.1, and its main branch
+on 2026-12-30).
+
+The job closes that gap with a second scan ([`scripts/osv-maven.py`](../scripts/osv-maven.py)) of exactly those poms, in
+a repository that has one. Each is scanned by itself, in a copy of the repository's poms. The scanned copy gets a marker
+dependency with a version, so that osv-scanner resolves it, and the `<type>` of a dependency is left out, because
+osv-scanner resolves only jars. The scan neither starts Maven nor runs anything of the repository. The result is
+osv-scanner's own resolution, as for every other `pom.xml`.
+
+The scan ends after ten minutes. The poms finished by then count, the rest is reported as not checked. A repository with
+hundreds of such poms does not finish in that time.
+
+**What osv-scanner reports as not checked is visible.** A `pom.xml` it could not resolve, or a direct dependency it could
+not find, is a warning on the file, a row on the Summary page (section *Dependencies*, with the reason) and a warning of
+the gate. This covers the first scan too, where a failure used to be hidden when another finding existed.
+
+- A direct dependency that the registry does not know, for example one from a private registry, is named, and the rest of
+  the `pom.xml` is checked.
+- A module of the same repository in the same version is not named, because its own `pom.xml` is checked.
+- When the registry does not know a dependency of a dependency, the whole `pom.xml` is usually reported as not checked.
+
+**What stays silent**, because osv-scanner does not report it: a dependency of a dependency that it skips without an error,
+an imported BOM that the registry does not know, a dependency of a type other than `jar` in a `pom.xml` of the first scan,
+and profiles that Maven activates by a file or a JDK.
+
+**Exempting a `pom.xml`.** What can never be checked is accepted in `.osv-maven-ignore` at the repository root, one line
+for each `pom.xml`, always with a reason:
+
+```
+# <pom.xml> [<groupId:artifactId> ...] # <reason>
+services/billing/pom.xml com.example.internal:audit-client # our own library, scanned in its own repository
+legacy/pom.xml # not built any more
+```
+
+With libraries, the line covers only those: when anything else is unchecked too, the `pom.xml` is reported again. Without
+libraries it covers everything, also an outage of the registry, deps.dev or osv.dev: on such a day nothing of that
+`pom.xml` is checked and nobody is warned. So name the libraries where you can. It is not an ignore list for findings: an
+advisory found in the `pom.xml` still counts. The Summary page lists what is exempt; a line that is malformed or names no
+`pom.xml` of the repository is a warning.
+
+**DefectDojo.** A finding of a `pom.xml` that was not checked is missing from the report, which is not the same as fixed.
+So while anything is unchecked and not exempt, the upload adds osv-scanner findings and closes none. The job *upload to
+DefectDojo* warns about it in every such run, because otherwise fixed findings would stay open unnoticed. Make the library
+resolvable or exempt it, and the next run closes them.
+
+**What blocks.** With `maven-managed: report` (the default) nothing the second scan finds, misses or breaks on blocks. An
+advisory that the first scan finds too (in a lockfile or another `pom.xml`) blocks with `enforce`, as it did before. With
+`maven-managed: enforce` and `enforce`, the findings of the second scan block at `fail-on`, and so does a `pom.xml` of that
+scan that is not fully checked; the gate names it. A failure of the first scan is only a warning when osv-scanner itself
+does not fail with it. Making `enforce` the default is a later minor release, announced in advance.
+
 ## SBOM and Grype
 
 The `sbom` job runs Syft over the repository as checked out and writes a CycloneDX SBOM (`sbom.cdx.json` in the
@@ -258,7 +318,8 @@ predate the PR: an advisory published yesterday blocks every branch today. Fix i
 | Scanner | Fix | Confirmed false positive, accepted risk |
 |---|---|---|
 | secrets | rotate first, then remove from the code (PLAN.md §8) | once rotated: the fingerprint in `.gitleaksignore` (above) |
-| dependencies | upgrade to the fixed version the table shows | unreachable code: `osv-scanner.toml` (above); merely inconvenient: accept in DefectDojo |
+| dependencies | upgrade to the fixed version the table shows (a Maven version that a parent or a BOM sets: upgrade that) | unreachable code: `osv-scanner.toml` (above); merely inconvenient: accept in DefectDojo |
+| dependencies: a `pom.xml` not checked | make the library or the registry reachable (*Maven versions from a parent*) | `.osv-maven-ignore` with a reason |
 | iac | as the resolution says | the check ID in `.trivyignore`, with a comment saying why |
 | sast | as the rule says | `nosemgrep: <rule-id>` on the line; a path in `.semgrepignore` |
 | baseline rules | as the rule says (*Baseline rules*) | `nosemgrep: <rule>` with the reason; gitleaks: the fingerprint in `.gitleaksignore` |
